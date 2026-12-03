@@ -1,0 +1,41 @@
+# Working notes. Not part of the public repository; see ARCHITECTURE.md instead.
+/docs/
+
+# Secrets and local data
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.age
+*.cred
+/data/
+
+# Rust
+/target/
+
+# Node
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Editors, tools and operating systems
+.idea/
+.vscode/
+.claude/settings.local.json
+.DS_Store
+Thumbs.db
