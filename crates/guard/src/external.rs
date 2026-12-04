@@ -568,7 +568,10 @@ mod tests {
             .conn
             .execute(
                 "UPDATE actions SET params = ?1",
-                [br#"{"body":"Other.","subject":"Hi","to":["x@example.com"]}"#.as_slice()],
+                [
+                    br#"{"bcc":[],"body":"Other.","cc":[],"subject":"Hi","to":["x@example.com"]}"#
+                        .as_slice(),
+                ],
             )
             .unwrap();
         assert_eq!(guard.external_content(external), Err(Denied::Storage));
@@ -581,7 +584,7 @@ mod tests {
         let dir = TempDir::new();
         let (mut guard, device, mail, waiting) = approved(&dir);
         // A second approved mail, which is started before the restart.
-        let other = br#"{"body":"Bye.","subject":"Hi","to":["a@example.com"]}"#;
+        let other = br#"{"bcc":[],"body":"Bye.","cc":[],"subject":"Hi","to":["a@example.com"]}"#;
         let send = submission(2, Some(mail), Operation::MailSend, other);
         let card = card_in(guard.submit_action(&send, at(5)).unwrap());
         let Decision::Approved { external: started } =

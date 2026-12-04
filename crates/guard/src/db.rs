@@ -222,6 +222,48 @@ BEGIN
     SELECT RAISE(ABORT, 'an external operation does not move that way');
 END;
 
+-- Releases: an approval for text to leave a private workspace. Each is
+-- good for creating one open workspace.
+CREATE TABLE releases (
+    id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+    action     BLOB NOT NULL REFERENCES actions (id),
+    card       BLOB NOT NULL UNIQUE REFERENCES cards (id),
+    created_at INTEGER NOT NULL,
+    -- The one workspace created from it.
+    used_by    BLOB UNIQUE REFERENCES workspaces (id),
+    used_at    INTEGER,
+    -- Set when it was withdrawn before it was used.
+    void_at    INTEGER,
+    CHECK ((used_by IS NULL) = (used_at IS NULL)),
+    CHECK (used_by IS NULL OR void_at IS NULL)
+) STRICT;
+
+CREATE TRIGGER release_is_used_once
+BEFORE UPDATE OF used_by ON releases
+WHEN OLD.used_by IS NOT NULL OR OLD.void_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'a release is used once, and not after it is void');
+END;
+
+-- Repeating scheduled tasks, with the settings the user last confirmed.
+CREATE TABLE timers (
+    id           BLOB PRIMARY KEY CHECK (length(id) = 16),
+    -- Counts the confirmations. A change names the version it was made from.
+    version      INTEGER NOT NULL CHECK (version >= 1),
+    -- The confirmed settings, as canonical bytes.
+    settings     BLOB NOT NULL,
+    -- The card whose approval confirmed this version.
+    card         BLOB NOT NULL REFERENCES cards (id),
+    confirmed_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TRIGGER timer_version_goes_up_by_one
+BEFORE UPDATE ON timers
+WHEN NEW.version <> OLD.version + 1
+BEGIN
+    SELECT RAISE(ABORT, 'a scheduled task changes only with a new version');
+END;
+
 -- The activity log. Records are only ever added. `record` is the canonical
 -- bytes of one record, `chain` their SHA-256.
 CREATE TABLE log (

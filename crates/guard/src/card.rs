@@ -23,16 +23,16 @@
 //!    stored parameters still have the action's fingerprint;
 //! 4. for an approval: nothing is paused, the workspace exists and is in
 //!    the state the operation needs, and the connection is enabled;
-//! 5. the card changes state, and an approval creates one external
-//!    operation, waiting to start.
+//! 5. the card changes state, and an approval has its one effect: an
+//!    external operation waiting to start, a release, or the confirmed
+//!    settings of a scheduled task.
 //!
 //! A card is decided once. The same approval submitted again finds the card
 //! closed. Rejecting works while paused; approving doesn't.
 //!
-//! Not here yet: approving a release or a scheduled task (those cards can only be
-//! rejected), a reason given with a rejection, grants offered on a card, a
-//! stopped task, and the manifest's layout per operation: `content` is the
-//! parameters as they are.
+//! Not here yet: a reason given with a rejection, grants offered on a card,
+//! a stopped task, changing the text of a release in the console, and the
+//! manifest's layout per operation: `content` is the parameters as they are.
 
 use std::collections::BTreeMap;
 
@@ -45,7 +45,8 @@ use crate::action::{self, CardState, Category, Executor, Operation, fingerprint}
 use crate::connection::{self, Kind};
 use crate::guard::{Denied, Entropy, Guard, Now};
 use crate::ids::{
-    ActionId, CardId, ConnectionId, DeviceId, ExternalId, InstanceId, Nonce, WorkspaceId,
+    ActionId, CardId, ConnectionId, DeviceId, ExternalId, InstanceId, Nonce, ReleaseId, TimerId,
+    WorkspaceId,
 };
 use crate::key::SIGNATURE_LEN;
 use crate::log::{self, Entry, Signed};
@@ -116,6 +117,18 @@ pub enum Decision {
     Approved {
         /// The external operation.
         external: ExternalId,
+    },
+    /// Approved. One open workspace can be created from this release.
+    Released {
+        /// The release.
+        release: ReleaseId,
+    },
+    /// Approved. The scheduled task now has these settings.
+    Scheduled {
+        /// The scheduled task.
+        timer: TimerId,
+        /// The version of its settings.
+        version: u64,
     },
     /// Rejected.
     Rejected,
@@ -296,50 +309,93 @@ impl<E: Entropy> Guard<E> {
                     State::Open | State::Switching,
                 ) => return Err(Denied::WrongState),
             }
+            let mut fresh = [0u8; 16];
+            if !self.entropy.fill(&mut fresh) {
+                return Err(Denied::NoEntropy);
+            }
             match (operation.executor(), connection) {
-                (Executor::Mail, Some(id)) => match connection::enabled_kind(&tx, id)? {
-                    Some(Kind::Mail) => {}
-                    Some(Kind::Model | Kind::Search) | None => {
-                        return Err(Denied::WrongConnectionState);
+                (Executor::Mail, Some(id)) => {
+                    match connection::enabled_kind(&tx, id)? {
+                        Some(Kind::Mail) => {}
+                        Some(Kind::Model | Kind::Search) | None => {
+                            return Err(Denied::WrongConnectionState);
+                        }
                     }
-                },
+                    let external = ExternalId::from_bytes(fresh);
+                    tx.execute(
+                        "INSERT INTO externals (id, action, card, state, created_at) \
+                         VALUES (?1, ?2, ?3, 0, ?4)",
+                        rusqlite::params![
+                            external.as_bytes().as_slice(),
+                            pending.action.as_bytes().as_slice(),
+                            card.as_bytes().as_slice(),
+                            now.unix_seconds
+                        ],
+                    )?;
+                    log::append(
+                        &tx,
+                        now.unix_seconds,
+                        &Entry::CardApproved {
+                            card,
+                            external,
+                            signed,
+                        },
+                    )?;
+                    Decision::Approved { external }
+                }
                 (Executor::Mail, None) | (Executor::Host, Some(_)) => {
                     return Err(Denied::Storage);
                 }
-                // A release permit, or a schedule's settings: not built.
-                (Executor::Host, None) => return Err(Denied::CannotApproveYet),
-            }
-            let mut external = [0u8; 16];
-            if !self.entropy.fill(&mut external) {
-                return Err(Denied::NoEntropy);
-            }
-            let external = ExternalId::from_bytes(external);
-            tx.execute(
-                "INSERT INTO externals (id, action, card, state, created_at) \
-                 VALUES (?1, ?2, ?3, 0, ?4)",
-                rusqlite::params![
-                    external.as_bytes().as_slice(),
-                    pending.action.as_bytes().as_slice(),
-                    card.as_bytes().as_slice(),
-                    now.unix_seconds
-                ],
-            )?;
-            log::append(
-                &tx,
-                now.unix_seconds,
-                &Entry::CardApproved {
-                    card,
-                    external,
-                    signed,
+                (Executor::Host, None) => match operation.category() {
+                    Category::Release => {
+                        let release = ReleaseId::from_bytes(fresh);
+                        crate::release::create(&tx, release, pending.action, card, now)?;
+                        log::append(
+                            &tx,
+                            now.unix_seconds,
+                            &Entry::ReleaseApproved {
+                                card,
+                                release,
+                                signed,
+                            },
+                        )?;
+                        Decision::Released { release }
+                    }
+                    Category::Schedule => {
+                        let (timer, version) = crate::schedule::confirm(
+                            &tx,
+                            TimerId::from_bytes(fresh),
+                            operation,
+                            &params,
+                            card,
+                            now,
+                        )?;
+                        log::append(
+                            &tx,
+                            now.unix_seconds,
+                            &Entry::TimerConfirmed {
+                                card,
+                                timer,
+                                version,
+                                signed,
+                            },
+                        )?;
+                        Decision::Scheduled { timer, version }
+                    }
+                    Category::Read
+                    | Category::Organize
+                    | Category::Send
+                    | Category::Irreversible => return Err(Denied::Storage),
                 },
-            )?;
-            Decision::Approved { external }
+            }
         } else {
             log::append(&tx, now.unix_seconds, &Entry::CardRejected { card, signed })?;
             Decision::Rejected
         };
         let state = match decision {
-            Decision::Approved { .. } => CardState::Approved,
+            Decision::Approved { .. } | Decision::Released { .. } | Decision::Scheduled { .. } => {
+                CardState::Approved
+            }
             Decision::Rejected => CardState::Rejected,
         };
         let changed = tx.execute(
@@ -482,7 +538,7 @@ pub(crate) mod tests {
         );
 
         // Another card for other content: another salt and another nonce.
-        let other = br#"{"body":"Bye.","subject":"Hi","to":["a@example.com"]}"#;
+        let other = br#"{"bcc":[],"body":"Bye.","cc":[],"subject":"Hi","to":["a@example.com"]}"#;
         let send = submission(2, Some(mail), Operation::MailSend, other);
         let second = card_in(guard.submit_action(&send, at(4)).unwrap());
         let bytes = guard.card_manifest(second).unwrap().unwrap();
@@ -605,7 +661,7 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let (mut guard, device, mail, card) = with_card(&dir);
         let id = device.key.device_id();
-        let other = br#"{"body":"Hello.","subject":"Hi","to":["b@example.com"]}"#;
+        let other = br#"{"bcc":[],"body":"Hello.","cc":[],"subject":"Hi","to":["b@example.com"]}"#;
         let send = submission(2, Some(mail), Operation::MailSend, other);
         let second = card_in(guard.submit_action(&send, at(4)).unwrap());
 
@@ -696,7 +752,7 @@ pub(crate) mod tests {
     fn while_paused_a_card_can_be_rejected_and_not_approved() {
         let dir = TempDir::new();
         let (mut guard, device, mail, card) = with_card(&dir);
-        let other = br#"{"body":"Bye.","subject":"Hi","to":["a@example.com"]}"#;
+        let other = br#"{"bcc":[],"body":"Bye.","cc":[],"subject":"Hi","to":["a@example.com"]}"#;
         let send = submission(2, Some(mail), Operation::MailSend, other);
         let second = card_in(guard.submit_action(&send, at(4)).unwrap());
         let pause = guard.pause(at(5)).unwrap();
@@ -760,7 +816,9 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let (mut guard, device, mail) = ready(&dir, true);
         let marker = "MARKER-c4rd00-THAT-MUST-NOT-REMAIN";
-        let params = format!("{{\"body\":\"{marker}\"}}");
+        let params = format!(
+            "{{\"bcc\":[],\"body\":\"{marker}\",\"cc\":[],\"subject\":\"s\",\"to\":[\"a@example.com\"]}}"
+        );
         let send = submission(1, Some(mail), Operation::MailSend, params.as_bytes());
         let card = card_in(guard.submit_action(&send, at(4)).unwrap());
         let manifest = guard.card_manifest(card).unwrap().unwrap();
@@ -804,26 +862,5 @@ pub(crate) mod tests {
                 .execute("UPDATE externals SET state = 0, closed_at = NULL", [])
                 .is_err()
         );
-    }
-
-    #[test]
-    fn a_release_or_a_schedule_can_be_rejected_and_not_yet_approved() {
-        let dir = TempDir::new();
-        let (mut guard, device, _) = ready(&dir, true);
-        let release = submission(1, None, Operation::FlowRelease, br#"{"text":"x"}"#);
-        let timer = submission(2, None, Operation::TimerCreate, br#"{"task":"x"}"#);
-        for action in [release, timer] {
-            let card = card_in(guard.submit_action(&action, at(4)).unwrap());
-            assert_eq!(
-                decide(&mut guard, &device, card, true, 5),
-                Err(Denied::CannotApproveYet)
-            );
-            assert_eq!(state(&guard, card), CardState::Pending);
-            assert_eq!(
-                decide(&mut guard, &device, card, false, 5),
-                Ok(Decision::Rejected)
-            );
-        }
-        assert_eq!(externals(&guard), 0);
     }
 }
