@@ -371,6 +371,16 @@ mod tests {
         assert!(other_populated(&dir.0.join("absent"), "own.service").is_err());
     }
 
+    /// Swaps a file's content in one step, as the kernel's files change: a
+    /// reader sees the old text or the new, never an empty file in between.
+    /// A plain write truncates first, and a reader that came at that moment
+    /// made these tests fail now and then.
+    fn replace(path: &Path, text: &str) {
+        let staged = path.with_extension("new");
+        fs::write(&staged, text).unwrap();
+        fs::rename(&staged, path).unwrap();
+    }
+
     const SHORT: Duration = Duration::from_millis(150);
     const TICK: Duration = Duration::from_millis(5);
 
@@ -422,7 +432,7 @@ mod tests {
         let events = cgroup.join("cgroup.events");
         let flip = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
-            fs::write(events, "populated 0\n").unwrap();
+            replace(&events, "populated 0\n");
         });
         assert_eq!(
             kill_and_confirm(&cgroup, Duration::from_secs(20), TICK),
@@ -446,7 +456,7 @@ mod tests {
         let events = broken.join("cgroup.events");
         let flip = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(40));
-            fs::write(events, "garbage\n").unwrap();
+            replace(&events, "garbage\n");
         });
         assert_eq!(
             kill_and_confirm(&broken, Duration::from_secs(20), TICK),
