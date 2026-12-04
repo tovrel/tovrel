@@ -59,6 +59,169 @@ CREATE TABLE pauses (
     lifted_by  BLOB
 ) STRICT;
 
+-- Workspaces. A row is never removed: an identifier is used once.
+CREATE TABLE workspaces (
+    id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+    -- 0 open, 1 switching, 2 private. It only ever goes up.
+    state      INTEGER NOT NULL CHECK (state IN (0, 1, 2)),
+    -- 0 the user, 1 an open task, 2 a private task.
+    origin     INTEGER NOT NULL,
+    parent     BLOB,
+    -- The current start; NULL while not running.
+    start      BLOB,
+    -- The switch in progress; set only while switching.
+    switch     BLOB,
+    -- Which services have confirmed the switch: a set of three bits.
+    confirmed  INTEGER NOT NULL DEFAULT 0 CHECK (confirmed BETWEEN 0 AND 7),
+    created_at INTEGER NOT NULL,
+    deleted_at INTEGER
+) STRICT;
+
+-- The rule that matters most about a workspace, kept by the database too:
+-- whatever the code above it does, a state never goes back.
+CREATE TRIGGER workspace_state_only_rises
+BEFORE UPDATE OF state ON workspaces
+WHEN NEW.state < OLD.state
+BEGIN
+    SELECT RAISE(ABORT, 'a workspace state cannot go back');
+END;
+
+CREATE TRIGGER workspace_is_never_removed
+BEFORE DELETE ON workspaces
+BEGIN
+    SELECT RAISE(ABORT, 'a workspace row is never removed');
+END;
+
+-- Every start there ever was. An identifier is used once.
+CREATE TABLE starts (
+    id            BLOB PRIMARY KEY CHECK (length(id) = 16),
+    workspace     BLOB NOT NULL REFERENCES workspaces (id),
+    registered_at INTEGER NOT NULL,
+    ended_at      INTEGER
+) STRICT;
+
+-- Connections. A row is never removed: an identifier is used once.
+CREATE TABLE connections (
+    id                BLOB PRIMARY KEY CHECK (length(id) = 16),
+    -- 0 mail, 1 model, 2 search.
+    kind              INTEGER NOT NULL CHECK (kind IN (0, 1, 2)),
+    -- 0 waiting for its secret, 1 waiting for a test, 2 enabled,
+    -- 3 disabled, 4 deleted.
+    state             INTEGER NOT NULL CHECK (state BETWEEN 0 AND 4),
+    -- The settings, as canonical bytes. They may name an account, so they
+    -- are deleted, with the two values below, when the connection is.
+    settings          BLOB,
+    -- The salt of the commitment the devices sign.
+    salt              BLOB CHECK (salt IS NULL OR length(salt) = 32),
+    -- What the vault and the connector compare before a secret is used.
+    -- Not salted: it must not outlive the settings.
+    config_hash       BLOB CHECK (config_hash IS NULL OR length(config_hash) = 32),
+    -- The salted commitment to kind and settings. It is in the activity log
+    -- too, and says nothing once the salt is gone.
+    commitment        BLOB NOT NULL CHECK (length(commitment) = 32),
+    created_by        BLOB NOT NULL,
+    created_at        INTEGER NOT NULL,
+    deleted_at        INTEGER,
+    -- When the vault said it had deleted the secret.
+    secret_deleted_at INTEGER,
+    CHECK ((state = 4) = (settings IS NULL)),
+    CHECK ((state = 4) = (salt IS NULL)),
+    CHECK ((state = 4) = (config_hash IS NULL)),
+    CHECK ((state = 4) = (deleted_at IS NOT NULL))
+) STRICT;
+
+CREATE TRIGGER connection_is_never_removed
+BEFORE DELETE ON connections
+BEGIN
+    SELECT RAISE(ABORT, 'a connection row is never removed');
+END;
+
+CREATE TRIGGER deleted_connection_stays_deleted
+BEFORE UPDATE OF state ON connections
+WHEN OLD.state = 4 AND NEW.state <> 4
+BEGIN
+    SELECT RAISE(ABORT, 'a deleted connection does not come back');
+END;
+
+-- Actions the guard had to ask a person about. Reads are not kept here.
+CREATE TABLE actions (
+    id          BLOB PRIMARY KEY CHECK (length(id) = 16),
+    workspace   BLOB NOT NULL REFERENCES workspaces (id),
+    -- The host's number for the tool call. Not repeated in a workspace.
+    call        BLOB NOT NULL CHECK (length(call) = 16),
+    connection  BLOB REFERENCES connections (id),
+    operation   TEXT NOT NULL,
+    -- 0 a tool call of the model, 1 a program in the workspace.
+    source      INTEGER NOT NULL CHECK (source IN (0, 1)),
+    -- The parameters, as canonical bytes, and the fingerprint computed from
+    -- them. The fingerprint is not salted. Both are deleted with the
+    -- workspace.
+    params      BLOB,
+    fingerprint BLOB CHECK (fingerprint IS NULL OR length(fingerprint) = 32),
+    created_at  INTEGER NOT NULL,
+    UNIQUE (workspace, call),
+    CHECK ((params IS NULL) = (fingerprint IS NULL))
+) STRICT;
+
+-- Approval cards. One card asks about one action.
+CREATE TABLE cards (
+    id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+    action     BLOB NOT NULL UNIQUE REFERENCES actions (id),
+    -- 0 pending, 1 approved, 2 rejected, 3 withdrawn.
+    state      INTEGER NOT NULL CHECK (state BETWEEN 0 AND 3),
+    created_at INTEGER NOT NULL,
+    closed_at  INTEGER,
+    -- The card's own single-use number. It is in the manifest and in the
+    -- bytes a device signs to decide the card.
+    nonce         BLOB NOT NULL CHECK (length(nonce) = 16),
+    -- What the user is shown, as canonical bytes, with a salt of its own
+    -- inside. Deleted with the workspace.
+    manifest      BLOB,
+    -- SHA-256 of the manifest: what a device signs. It stays; the salt in
+    -- the manifest keeps it from being used to test guesses.
+    manifest_hash BLOB NOT NULL CHECK (length(manifest_hash) = 32),
+    CHECK ((state = 0) = (closed_at IS NULL))
+) STRICT;
+
+-- Every state but pending is final.
+CREATE TRIGGER card_is_decided_once
+BEFORE UPDATE OF state ON cards
+WHEN OLD.state <> 0
+BEGIN
+    SELECT RAISE(ABORT, 'a card that is no longer pending does not change');
+END;
+
+-- External operations: approved actions, each carried out at most once.
+CREATE TABLE externals (
+    id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+    action     BLOB NOT NULL REFERENCES actions (id),
+    -- The card whose approval it rests on. One approval, one operation.
+    card       BLOB NOT NULL UNIQUE REFERENCES cards (id),
+    -- 0 waiting to start, 1 started, 2 done, 3 failed (it did not happen),
+    -- 4 outcome unknown, 5 void (it never started).
+    state      INTEGER NOT NULL CHECK (state BETWEEN 0 AND 5),
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    closed_at  INTEGER,
+    CHECK ((state IN (0, 5)) = (started_at IS NULL)),
+    CHECK ((state IN (0, 1)) = (closed_at IS NULL))
+) STRICT;
+
+-- At most once, kept by the database too: an operation starts only from
+-- waiting, and nothing brings one back to waiting or to started. The only
+-- step out of an end state is from unknown to done, when it is found
+-- to have happened.
+CREATE TRIGGER external_moves_only_forward
+BEFORE UPDATE OF state ON externals
+WHEN NOT (
+    (OLD.state = 0 AND NEW.state IN (1, 5))
+    OR (OLD.state = 1 AND NEW.state IN (2, 3, 4))
+    OR (OLD.state = 4 AND NEW.state = 2)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'an external operation does not move that way');
+END;
+
 -- The activity log. Records are only ever added. `record` is the canonical
 -- bytes of one record, `chain` their SHA-256.
 CREATE TABLE log (
@@ -162,6 +325,16 @@ impl Db {
         <[u8; 16]>::try_from(bytes)
             .map(InstanceId::from_bytes)
             .map_err(|_| DbError::NotOurs)
+    }
+
+    /// Empties the write-ahead log, so that content deleted from the
+    /// database is not still readable there. `false` when the log could not
+    /// be emptied; the content must then not be reported as cleared.
+    pub(crate) fn truncate_log(&self) -> bool {
+        let busy: rusqlite::Result<i64> =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+        busy == Ok(0)
     }
 }
 

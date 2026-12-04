@@ -23,10 +23,12 @@ use std::time::Duration;
 
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
+use crate::action::IssuedReceipt;
 use crate::add::PendingName;
 use crate::commit;
+use crate::connection::{self, Change, PendingConnection};
 use crate::db::{Db, DbError};
-use crate::ids::{DeviceId, InstanceId, Nonce};
+use crate::ids::{DeviceId, InstanceId, Nonce, ReceiptId};
 use crate::key::{DeviceKey, SIGNATURE_LEN};
 use crate::log::{self, Entry, Signed};
 use crate::message::Action;
@@ -95,6 +97,55 @@ pub enum Denied {
     /// This action needs content the guard must be given first; it has its
     /// own request.
     NeedsContent,
+    /// No workspace has this identifier.
+    UnknownWorkspace,
+    /// The identifier belongs to a workspace already, perhaps a deleted one.
+    KnownWorkspace,
+    /// The workspace has been deleted.
+    DeletedWorkspace,
+    /// The workspace is not in the state this needs.
+    WrongState,
+    /// Not the workspace's current start.
+    WrongStart,
+    /// The start's identifier was used before.
+    KnownStart,
+    /// The workspace has a current start.
+    Running,
+    /// Not the switch in progress.
+    WrongSwitch,
+    /// Everything is paused.
+    Paused,
+    /// The settings are not in the accepted form.
+    BadConfig,
+    /// No connection has this identifier.
+    UnknownConnection,
+    /// The identifier belongs to a connection already, perhaps a deleted
+    /// one.
+    KnownConnection,
+    /// The connection has been deleted.
+    DeletedConnection,
+    /// The connection is not in the state this needs.
+    WrongConnectionState,
+    /// The configuration named is not the connection's.
+    ChangedConfig,
+    /// No card has this identifier.
+    UnknownCard,
+    /// The card is no longer pending: it was decided or withdrawn.
+    CardClosed,
+    /// Approving this kind of card isn't built yet. It can be rejected.
+    CannotApproveYet,
+    /// No external operation has this identifier.
+    UnknownExternal,
+    /// The external operation is not in the state this needs. One that was
+    /// started is never started again.
+    WrongExternalState,
+    /// The receipt was never issued, was used, has expired, was voided by a
+    /// restart, or is for another read.
+    BadReceipt,
+    /// The decision took effect, but what it deleted may still be readable
+    /// in the database's log file. Clearing has to be tried again; nothing
+    /// may be shown as cleared before that.
+    NotCleared,
     /// Random bytes could not be had.
     NoEntropy,
     /// The database refused. Nothing was changed.
@@ -119,6 +170,28 @@ impl core::fmt::Display for Denied {
             Self::NotCurrentPause => "not the current pause",
             Self::Unencodable => "action can't be encoded",
             Self::NeedsContent => "this action has its own request",
+            Self::UnknownWorkspace => "unknown workspace",
+            Self::KnownWorkspace => "workspace identifier is already used",
+            Self::DeletedWorkspace => "workspace is deleted",
+            Self::WrongState => "workspace is not in the required state",
+            Self::WrongStart => "not the workspace's current start",
+            Self::KnownStart => "start identifier is already used",
+            Self::Running => "workspace is running",
+            Self::WrongSwitch => "not the switch in progress",
+            Self::Paused => "everything is paused",
+            Self::BadConfig => "settings are not in the accepted form",
+            Self::UnknownConnection => "unknown connection",
+            Self::KnownConnection => "connection identifier is already used",
+            Self::DeletedConnection => "connection is deleted",
+            Self::WrongConnectionState => "connection is not in the required state",
+            Self::ChangedConfig => "not the connection's configuration",
+            Self::UnknownCard => "unknown card",
+            Self::CardClosed => "card is no longer pending",
+            Self::CannotApproveYet => "this kind of card can't be approved yet",
+            Self::UnknownExternal => "unknown external operation",
+            Self::WrongExternalState => "external operation is not in the required state",
+            Self::BadReceipt => "receipt is not valid for this read",
+            Self::NotCleared => "done, but deleted content is not yet cleared",
             Self::NoEntropy => "no random bytes",
             Self::Storage => "the database refused",
         })
@@ -162,6 +235,9 @@ pub struct Settings {
     pub nonce_lifetime: Duration,
     /// How long a pairing link may be used.
     pub pairing_lifetime: Duration,
+    /// How long a receipt for a read can be used. It only has to cover the
+    /// hop between two host services; the value comes from measuring that.
+    pub receipt_lifetime: Duration,
     /// The console's origin, as configured on the host. It is part of what a
     /// pairing proves.
     pub console_origin: String,
@@ -176,13 +252,15 @@ pub struct Guard<E: Entropy> {
     pub(crate) settings: Settings,
     pub(crate) pairing: Option<crate::pairing::Open>,
     pub(crate) pending_names: HashMap<Nonce, PendingName>,
+    pub(crate) pending_connections: HashMap<Nonce, PendingConnection>,
+    pub(crate) receipts: HashMap<ReceiptId, IssuedReceipt>,
 }
 
 impl<E: Entropy> Guard<E> {
     /// Starts on an existing database.
-    pub fn open(db: Db, entropy: E, settings: Settings) -> Result<Self, DbError> {
+    pub fn open(db: Db, entropy: E, settings: Settings, now: Now) -> Result<Self, DbError> {
         let instance = db.instance()?;
-        Ok(Self {
+        let mut guard = Self {
             db,
             instance,
             nonces: NonceTable::new(settings.nonce_lifetime),
@@ -190,7 +268,14 @@ impl<E: Entropy> Guard<E> {
             settings,
             pairing: None,
             pending_names: HashMap::new(),
-        })
+            pending_connections: HashMap::new(),
+            receipts: HashMap::new(),
+        };
+        // A restart leaves every unfinished switch unfinished.
+        guard.discard_confirmations().map_err(|_| DbError::Sqlite)?;
+        // And nothing that was approved before the restart starts after it.
+        guard.settle_externals(now).map_err(|_| DbError::Sqlite)?;
+        Ok(guard)
     }
 
     /// This installation's identifier.
@@ -391,6 +476,18 @@ impl<E: Entropy> Guard<E> {
                     Err(Denied::NotCurrentPause)
                 }
             }
+            Action::CreateConnection { connection, config } => {
+                connection::fits(conn, Change::Create, connection, config)
+            }
+            Action::EnableConnection { connection, config } => {
+                connection::fits(conn, Change::Enable, connection, config)
+            }
+            Action::DisableConnection { connection, config } => {
+                connection::fits(conn, Change::Disable, connection, config)
+            }
+            Action::DeleteConnection { connection, config } => {
+                connection::fits(conn, Change::Delete, connection, config)
+            }
         }
     }
 
@@ -404,9 +501,13 @@ impl<E: Entropy> Guard<E> {
         now: Now,
     ) -> Result<(Nonce, Vec<u8>), Denied> {
         match action {
-            Action::RevokeDevice { .. } | Action::Resume { .. } => self.issue(device, action, now),
-            // The guard has to be given the name first.
-            Action::AddDevice { .. } => Err(Denied::NeedsContent),
+            Action::RevokeDevice { .. }
+            | Action::Resume { .. }
+            | Action::EnableConnection { .. }
+            | Action::DisableConnection { .. }
+            | Action::DeleteConnection { .. } => self.issue(device, action, now),
+            // The guard has to be given the name, or the settings, first.
+            Action::AddDevice { .. } | Action::CreateConnection { .. } => Err(Denied::NeedsContent),
         }
     }
 
@@ -468,7 +569,32 @@ impl<E: Entropy> Guard<E> {
                 let key = DeviceKey::from_bytes(&public_key).ok_or(Denied::BadKey)?;
                 Some((key, pending.name.clone(), pending.salt))
             }
-            Action::RevokeDevice { .. } | Action::Resume { .. } => None,
+            Action::RevokeDevice { .. }
+            | Action::Resume { .. }
+            | Action::CreateConnection { .. }
+            | Action::EnableConnection { .. }
+            | Action::DisableConnection { .. }
+            | Action::DeleteConnection { .. } => None,
+        };
+        // For a new connection: the settings and salt the guard stored when
+        // it made the offer, checked the same way.
+        let new_connection = match action {
+            Action::CreateConnection { config, .. } => {
+                let pending = self
+                    .pending_connections
+                    .get(&nonce)
+                    .ok_or(Denied::Nonce(NonceError::Unknown))?;
+                if pending.config.commitment(&pending.salt) != Some(config) {
+                    return Err(Denied::Storage);
+                }
+                Some(pending.clone())
+            }
+            Action::RevokeDevice { .. }
+            | Action::AddDevice { .. }
+            | Action::Resume { .. }
+            | Action::EnableConnection { .. }
+            | Action::DisableConnection { .. }
+            | Action::DeleteConnection { .. } => None,
         };
 
         let tx = self
@@ -508,6 +634,19 @@ impl<E: Entropy> Guard<E> {
                     rusqlite::params![now.unix_seconds, device.as_bytes().as_slice(), pause],
                 )?;
             }
+            Action::CreateConnection { connection, config } => {
+                let pending = new_connection.as_ref().ok_or(Denied::Storage)?;
+                connection::insert(&tx, connection, pending, config, device, now)?;
+            }
+            Action::EnableConnection { connection, .. } => {
+                connection::apply(&tx, Change::Enable, connection, now)?;
+            }
+            Action::DisableConnection { connection, .. } => {
+                connection::apply(&tx, Change::Disable, connection, now)?;
+            }
+            Action::DeleteConnection { connection, .. } => {
+                connection::apply(&tx, Change::Delete, connection, now)?;
+            }
         }
         let signed = Signed {
             device,
@@ -522,6 +661,18 @@ impl<E: Entropy> Guard<E> {
                 signed,
             },
             Action::Resume { pause } => Entry::Resumed { pause, signed },
+            Action::CreateConnection { connection, .. } => {
+                Entry::ConnectionCreated { connection, signed }
+            }
+            Action::EnableConnection { connection, .. } => {
+                Entry::ConnectionEnabled { connection, signed }
+            }
+            Action::DisableConnection { connection, .. } => {
+                Entry::ConnectionDisabled { connection, signed }
+            }
+            Action::DeleteConnection { connection, .. } => {
+                Entry::ConnectionDeleted { connection, signed }
+            }
         };
         log::append(&tx, now.unix_seconds, &entry)?;
         tx.execute(
@@ -535,6 +686,14 @@ impl<E: Entropy> Guard<E> {
         if let Action::RevokeDevice { target } = action {
             // Whatever the revoked device was about to sign is void too.
             self.nonces.void_device(target);
+        }
+        self.pending_connections.remove(&nonce);
+        if let Action::DeleteConnection { .. } = action {
+            // The settings are out of the database; they must be out of its
+            // log file too before anyone is told they are gone.
+            if !self.db.truncate_log() {
+                return Err(Denied::NotCleared);
+            }
         }
         Ok(())
     }
@@ -583,6 +742,7 @@ pub(crate) mod tests {
         Settings {
             nonce_lifetime: LIFE,
             pairing_lifetime: PAIRING_LIFE,
+            receipt_lifetime: RECEIPT_LIFE,
             console_origin: ORIGIN.to_owned(),
         }
     }
@@ -622,6 +782,7 @@ pub(crate) mod tests {
 
     pub(crate) const LIFE: Duration = Duration::from_secs(120);
     pub(crate) const PAIRING_LIFE: Duration = Duration::from_secs(600);
+    pub(crate) const RECEIPT_LIFE: Duration = Duration::from_secs(30);
 
     pub(crate) fn at(seconds: u64) -> Now {
         Now {
@@ -636,7 +797,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn reopen(dir: &TempDir) -> Guard<Counter> {
-        Guard::open(Db::open(&dir.db()).unwrap(), Counter::new(), settings()).unwrap()
+        Guard::open(
+            Db::open(&dir.db()).unwrap(),
+            Counter::new(),
+            settings(),
+            at(0),
+        )
+        .unwrap()
     }
 
     /// A guard with one enrolled device.
@@ -1033,7 +1200,7 @@ pub(crate) mod tests {
         // No pairing link.
         let dir = TempDir::new();
         Db::create(&dir.db(), InstanceId::from_bytes([1; 16])).unwrap();
-        let mut dry = Guard::open(Db::open(&dir.db()).unwrap(), Broken, settings()).unwrap();
+        let mut dry = Guard::open(Db::open(&dir.db()).unwrap(), Broken, settings(), at(0)).unwrap();
         assert_eq!(dry.start_pairing(at(0)), Err(Denied::NoEntropy));
         drop(dry);
 

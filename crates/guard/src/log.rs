@@ -37,7 +37,10 @@ use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tovrel_manifest::{Int, Key, Value, decode, encode};
 
-use crate::ids::DeviceId;
+use crate::ids::{
+    ActionId, CardId, ConnectionId, DeviceId, ExternalId, StartId, SwitchId, WorkspaceId,
+};
+use crate::workspace::{Origin, State};
 
 /// The chain value before the first record.
 pub const GENESIS: [u8; 32] = [0; 32];
@@ -91,6 +94,137 @@ pub enum Entry {
         /// The agreement of the device that lifted it.
         signed: Signed,
     },
+    /// A workspace was registered.
+    WorkspaceRegistered {
+        /// The workspace.
+        workspace: WorkspaceId,
+        /// Its first state.
+        state: State,
+        /// Where it comes from.
+        origin: Origin,
+    },
+    /// A start of a workspace was registered.
+    StartRegistered {
+        /// The workspace.
+        workspace: WorkspaceId,
+        /// The start.
+        start: StartId,
+    },
+    /// A start was ended. Whether the container has gone is another matter.
+    StartEnded {
+        /// The workspace.
+        workspace: WorkspaceId,
+        /// The start.
+        start: StartId,
+    },
+    /// A workspace began to switch to private.
+    SwitchBegan {
+        /// The workspace.
+        workspace: WorkspaceId,
+        /// The identifier confirmations must carry.
+        switch: SwitchId,
+    },
+    /// A workspace became private: all three services confirmed.
+    BecamePrivate {
+        /// The workspace.
+        workspace: WorkspaceId,
+        /// The switch that was completed.
+        switch: SwitchId,
+    },
+    /// A workspace was deleted.
+    WorkspaceDeleted {
+        /// The workspace.
+        workspace: WorkspaceId,
+    },
+    /// A connection was created. It can't be used yet.
+    ConnectionCreated {
+        /// The connection.
+        connection: ConnectionId,
+        /// The agreement of the device that created it.
+        signed: Signed,
+    },
+    /// The vault reported that it holds the connection's secret.
+    ConnectionSecretStored {
+        /// The connection.
+        connection: ConnectionId,
+    },
+    /// The connection passed its test and is enabled.
+    ConnectionVerified {
+        /// The connection.
+        connection: ConnectionId,
+    },
+    /// A disabled connection was enabled again.
+    ConnectionEnabled {
+        /// The connection.
+        connection: ConnectionId,
+        /// The agreement of the device that enabled it.
+        signed: Signed,
+    },
+    /// A connection was disabled.
+    ConnectionDisabled {
+        /// The connection.
+        connection: ConnectionId,
+        /// The agreement of the device that disabled it.
+        signed: Signed,
+    },
+    /// A connection was deleted, with its settings.
+    ConnectionDeleted {
+        /// The connection.
+        connection: ConnectionId,
+        /// The agreement of the device that deleted it.
+        signed: Signed,
+    },
+    /// The vault reported that it deleted the secret of a deleted
+    /// connection.
+    ConnectionSecretDeleted {
+        /// The connection.
+        connection: ConnectionId,
+    },
+    /// An action needs a person's decision: a card was created.
+    CardCreated {
+        /// The workspace that asked.
+        workspace: WorkspaceId,
+        /// The action.
+        action: ActionId,
+        /// The card.
+        card: CardId,
+        /// The operation's fixed name.
+        operation: &'static str,
+    },
+    /// A pending card was withdrawn. It can no longer be approved.
+    CardWithdrawn {
+        /// The card.
+        card: CardId,
+    },
+    /// A card was approved, and an external operation now waits to start.
+    CardApproved {
+        /// The card.
+        card: CardId,
+        /// The external operation.
+        external: ExternalId,
+        /// The agreement of the device that approved.
+        signed: Signed,
+    },
+    /// A card was rejected.
+    CardRejected {
+        /// The card.
+        card: CardId,
+        /// The decision of the device that rejected.
+        signed: Signed,
+    },
+    /// An external operation was allowed to start. This is on disk before
+    /// the answer is given.
+    ExternalStarted {
+        /// The external operation.
+        external: ExternalId,
+    },
+    /// An external operation reached an end state.
+    ExternalEnded {
+        /// The external operation.
+        external: ExternalId,
+        /// The state's fixed name.
+        outcome: &'static str,
+    },
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -134,6 +268,109 @@ fn record_bytes(seq: u64, prev: &[u8; 32], at: i64, entry: &Entry) -> Option<Vec
         Entry::Resumed { pause, signed } => {
             put("pause", Value::Int(Int::new(*pause)?))?;
             ("resumed", Some(signed))
+        }
+        Entry::WorkspaceRegistered {
+            workspace,
+            state,
+            origin,
+        } => {
+            put("workspace", Value::Str(workspace.to_string()))?;
+            put("state", Value::Str(state.name().to_owned()))?;
+            put("origin", Value::Str(origin.name().to_owned()))?;
+            if let Some(parent) = origin.parent() {
+                put("parent", Value::Str(parent.to_string()))?;
+            }
+            ("workspace-registered", None)
+        }
+        Entry::StartRegistered { workspace, start } => {
+            put("workspace", Value::Str(workspace.to_string()))?;
+            put("start", Value::Str(start.to_string()))?;
+            ("start-registered", None)
+        }
+        Entry::StartEnded { workspace, start } => {
+            put("workspace", Value::Str(workspace.to_string()))?;
+            put("start", Value::Str(start.to_string()))?;
+            ("start-ended", None)
+        }
+        Entry::SwitchBegan { workspace, switch } => {
+            put("workspace", Value::Str(workspace.to_string()))?;
+            put("switch", Value::Str(switch.to_string()))?;
+            ("switch-began", None)
+        }
+        Entry::BecamePrivate { workspace, switch } => {
+            put("workspace", Value::Str(workspace.to_string()))?;
+            put("switch", Value::Str(switch.to_string()))?;
+            ("became-private", None)
+        }
+        Entry::WorkspaceDeleted { workspace } => {
+            put("workspace", Value::Str(workspace.to_string()))?;
+            ("workspace-deleted", None)
+        }
+        Entry::ConnectionCreated { connection, signed } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-created", Some(signed))
+        }
+        Entry::ConnectionSecretStored { connection } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-secret-stored", None)
+        }
+        Entry::ConnectionVerified { connection } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-verified", None)
+        }
+        Entry::ConnectionEnabled { connection, signed } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-enabled", Some(signed))
+        }
+        Entry::ConnectionDisabled { connection, signed } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-disabled", Some(signed))
+        }
+        Entry::ConnectionDeleted { connection, signed } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-deleted", Some(signed))
+        }
+        Entry::ConnectionSecretDeleted { connection } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-secret-deleted", None)
+        }
+        Entry::CardCreated {
+            workspace,
+            action,
+            card,
+            operation,
+        } => {
+            put("workspace", Value::Str(workspace.to_string()))?;
+            put("action", Value::Str(action.to_string()))?;
+            put("card", Value::Str(card.to_string()))?;
+            put("operation", Value::Str((*operation).to_owned()))?;
+            ("card-created", None)
+        }
+        Entry::CardWithdrawn { card } => {
+            put("card", Value::Str(card.to_string()))?;
+            ("card-withdrawn", None)
+        }
+        Entry::CardApproved {
+            card,
+            external,
+            signed,
+        } => {
+            put("card", Value::Str(card.to_string()))?;
+            put("external", Value::Str(external.to_string()))?;
+            ("card-approved", Some(signed))
+        }
+        Entry::CardRejected { card, signed } => {
+            put("card", Value::Str(card.to_string()))?;
+            ("card-rejected", Some(signed))
+        }
+        Entry::ExternalStarted { external } => {
+            put("external", Value::Str(external.to_string()))?;
+            ("external-started", None)
+        }
+        Entry::ExternalEnded { external, outcome } => {
+            put("external", Value::Str(external.to_string()))?;
+            put("outcome", Value::Str((*outcome).to_owned()))?;
+            ("external-ended", None)
         }
     };
     put("kind", Value::Str(kind.to_owned()))?;

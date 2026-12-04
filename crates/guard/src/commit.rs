@@ -58,6 +58,12 @@ pub fn device_name(salt: &[u8; SALT_LEN], name: &str) -> Option<[u8; 32]> {
     commitment("device-name", salt, Value::Str(name.to_owned()))
 }
 
+/// The commitment to a connection's kind and settings. `content` is the
+/// object with those two members.
+pub fn connection_config(salt: &[u8; SALT_LEN], content: Value) -> Option<[u8; 32]> {
+    commitment("connection-config", salt, content)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

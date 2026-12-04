@@ -40,10 +40,29 @@ not instructions for the Tovrel agent itself.
   device with an existing device's signature over a salted commitment to
   its name, revoking a device, and pausing (no signature) and resuming (signed, bound to the
   number of the pause). Each of these decisions is written to the activity
-  log, a chain of records, in the same transaction. It has no interface to
-  other services yet, and no workspaces, actions, verdicts, approval cards,
-  grants or sign-in. The log has no deletable content, retention or
-  file yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
+  log, a chain of records, in the same transaction. It also keeps
+  workspaces: identifiers used once, at most one current start, and a state
+  that only moves from open to switching to private, the last step when
+  three services have confirmed. And it keeps connections (a mailbox, a model
+  or search service): created, enabled, disabled and deleted with a device's
+  signature over a salted commitment to kind and settings, usable only after
+  the secret is reported stored and the test passed, and deleted together
+  with their settings. It doesn't yet check what a connection's settings
+  contain, change them, or issue tickets for entering a secret. It has the
+  compiled-in table of operations and answers a submitted action: a read
+  from a private workspace gets a single-use receipt, an open workspace is
+  told to become private first, and anything else from the model becomes a
+  pending card (a program in the workspace can't make one). A card has a
+  manifest built from the submitted parameters; a device approves or rejects
+  it by signing the manifest's hash under the card's own nonce, and an
+  approved mail action becomes one external operation. That is started at
+  most once: "started" is written before the guard answers, a failed check
+  at start makes it void instead of keeping it for later, and a restart
+  voids what had not started and marks what had as unknown. A release or a
+  scheduled task can't be approved yet, and the parameters of an operation
+  are only checked for being a flat canonical object. It has no interface to other
+  services yet, and no attachments, grants or sign-in. The log has no deletable content, retention or file
+  yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
   `p256`, as agreed with the maintainer; any further dependency there needs
   agreement first. It gets random bytes through a trait, so its tests are
   repeatable; don't add a random-number crate for that.

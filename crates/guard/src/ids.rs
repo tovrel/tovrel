@@ -88,6 +88,57 @@ id_type!(
     Nonce,
     16
 );
+id_type!(
+    /// Identifies a workspace, the isolated computer of one task. Used once,
+    /// also after the workspace is deleted.
+    WorkspaceId,
+    16
+);
+id_type!(
+    /// Identifies one start of a workspace's container. New for every
+    /// start, and used once.
+    StartId,
+    16
+);
+id_type!(
+    /// Identifies one attempt to move a workspace to private. Confirmations
+    /// count only for the attempt they name.
+    SwitchId,
+    16
+);
+id_type!(
+    /// Identifies a connection: an account or service the installation uses.
+    /// Used once, also after the connection is deleted.
+    ConnectionId,
+    16
+);
+id_type!(
+    /// Identifies an action: one thing an agent asked to have done.
+    ActionId,
+    16
+);
+id_type!(
+    /// Identifies one tool call. The host makes it; within a workspace it
+    /// is not repeated.
+    CallId,
+    16
+);
+id_type!(
+    /// Identifies an approval card.
+    CardId,
+    16
+);
+id_type!(
+    /// Identifies a receipt for one read.
+    ReceiptId,
+    16
+);
+id_type!(
+    /// Identifies an external operation: one approved action, to be carried
+    /// out at most once.
+    ExternalId,
+    16
+);
 
 impl DeviceId {
     /// The identifier of the device with this public key.

@@ -17,19 +17,30 @@
 //! - `commit`: salted commitments, for content that may be deleted later;
 //! - `add`: adding a device with an existing device's signature;
 //! - `guard`: the device roster, revoking a device, pausing without a
-//!   signature and resuming with one.
+//!   signature and resuming with one;
+//! - `workspace`: workspaces, their starts, and the one-way move from open
+//!   to private;
+//! - `connection`: connections, their states, and creating, enabling,
+//!   disabling and deleting one with a device's signature;
+//! - `action`: the table of operations, an action's fingerprint, the
+//!   verdict on a submitted action, and receipts for reads;
+//! - `card`: what a card shows (its manifest), and approving or rejecting
+//!   one with a device's signature;
+//! - `external`: external operations, each started at most once.
 //!
-//! Not here yet: workspaces and their states, actions and verdicts, approval
-//! cards and manifests, grants,
-//! sign-in, the rest of the activity log (content, retention, the file), the
+//! Not here yet: approving a release or a scheduled task, attachments, grants, sign-in, changing a connection or entering its secret, the rest of the activity log (content, retention, the file), the
 //! small separate store for pausing when the disk is full, and any interface
 //! to other services.
 
 #![forbid(unsafe_code)]
 
+pub mod action;
 pub mod add;
+pub mod card;
 pub mod commit;
+pub mod connection;
 pub mod db;
+pub mod external;
 pub mod guard;
 pub mod ids;
 pub mod key;
@@ -38,3 +49,4 @@ pub mod mac;
 pub mod message;
 pub mod nonce;
 pub mod pairing;
+pub mod workspace;
