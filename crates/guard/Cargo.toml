@@ -1,0 +1,19 @@
+[package]
+name = "tovrel-guard"
+description = "The guard: who may do what, and proof that a device agreed. Small on purpose."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Every new dependency here needs prior agreement.
+[dependencies]
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+sha2 = { version = "0.11.3", default-features = false }
+tovrel-brand = { path = "../brand" }
+tovrel-manifest = { path = "../manifest" }
+
+[lints]
+workspace = true

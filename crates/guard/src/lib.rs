@@ -1,0 +1,30 @@
+//! The guard.
+//!
+//! The guard decides whether something may be done, asks a person when it
+//! must, and makes sure that what is then done is what the person agreed
+//! to. It parses no outside content, uses no network, holds no account
+//! secret and calls no model.
+//!
+//! This crate is at its beginning. What exists:
+//!
+//! - `key`: device public keys and signature checks (ECDSA P-256, 64-byte
+//!   signatures, both forms of `s`);
+//! - `message`: the bytes a device signs, built by the guard itself;
+//! - `nonce`: single-use numbers, in memory, on a monotonic clock;
+//! - `db`: the guard's SQLite database and its settings;
+//! - `guard`: the device roster (first device from the host terminal),
+//!   revoking a device, pausing without a signature and resuming with one.
+//!
+//! Not here yet: workspaces and their states, actions and verdicts, approval
+//! cards and manifests, grants, pairing and adding a device by signature,
+//! sign-in, the activity log, the small separate store for pausing when the
+//! disk is full, and any interface to other services.
+
+#![forbid(unsafe_code)]
+
+pub mod db;
+pub mod guard;
+pub mod ids;
+pub mod key;
+pub mod message;
+pub mod nonce;
