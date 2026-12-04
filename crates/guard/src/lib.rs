@@ -13,11 +13,13 @@
 //! - `nonce`: single-use numbers, in memory, on a monotonic clock;
 //! - `db`: the guard's SQLite database and its settings;
 //! - `log`: the activity log, a chain of records written with each decision;
-//! - `guard`: the device roster (first device from the host terminal),
-//!   revoking a device, pausing without a signature and resuming with one.
+//! - `pairing`: the first device, through a link from the host terminal;
+//! - `guard`: the device roster, revoking a device, pausing without a
+//!   signature and resuming with one.
 //!
 //! Not here yet: workspaces and their states, actions and verdicts, approval
-//! cards and manifests, grants, pairing and adding a device by signature,
+//! cards and manifests, grants, adding a device by an existing device's
+//! signature,
 //! sign-in, the rest of the activity log (content, retention, the file), the
 //! small separate store for pausing when the disk is full, and any interface
 //! to other services.
@@ -29,5 +31,7 @@ pub mod guard;
 pub mod ids;
 pub mod key;
 pub mod log;
+pub mod mac;
 pub mod message;
 pub mod nonce;
+pub mod pairing;

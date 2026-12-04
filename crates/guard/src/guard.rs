@@ -74,6 +74,12 @@ pub enum Denied {
     /// The roster has a device that isn't revoked, so a new one must be
     /// added with that device's signature, not from the terminal.
     DevicesExist,
+    /// No pairing link is open under that number, or it has expired.
+    NoPairing,
+    /// The proof was not made with the link's secret over this request.
+    BadProof,
+    /// The link was used for another request.
+    PairingUsed,
     /// The nonce was not accepted.
     Nonce(NonceError),
     /// The signature is not the device's signature over this action.
@@ -97,6 +103,9 @@ impl core::fmt::Display for Denied {
             Self::RevokedDevice => "device is revoked",
             Self::KnownDevice => "device is already known",
             Self::DevicesExist => "a device exists; the terminal can't add another",
+            Self::NoPairing => "no such pairing link",
+            Self::BadProof => "pairing proof does not match",
+            Self::PairingUsed => "pairing link was already used",
             Self::Nonce(NonceError::Unknown) => "nonce is unknown or already used",
             Self::Nonce(NonceError::Expired) => "nonce has expired",
             Self::Nonce(NonceError::Mismatch) => "nonce is for another device or action",
@@ -130,30 +139,48 @@ pub struct Device {
     pub id: DeviceId,
     /// Its public key.
     pub key: DeviceKey,
+    /// What the user called it. Text from outside.
+    pub name: String,
     /// The device that added it; `None` for the host terminal.
     pub added_by: Option<DeviceId>,
     /// Whether it has been revoked.
     pub revoked: bool,
 }
 
+/// What the guard is told at start. The two lifetimes have no built-in
+/// value: the right ones come from watching real pairings and approvals.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// How long an issued nonce may be used.
+    pub nonce_lifetime: Duration,
+    /// How long a pairing link may be used.
+    pub pairing_lifetime: Duration,
+    /// The console's origin, as configured on the host. It is part of what a
+    /// pairing proves.
+    pub console_origin: String,
+}
+
 /// The guard.
 pub struct Guard<E: Entropy> {
-    db: Db,
-    instance: InstanceId,
-    nonces: NonceTable,
-    entropy: E,
+    pub(crate) db: Db,
+    pub(crate) instance: InstanceId,
+    pub(crate) nonces: NonceTable,
+    pub(crate) entropy: E,
+    pub(crate) settings: Settings,
+    pub(crate) pairing: Option<crate::pairing::Open>,
 }
 
 impl<E: Entropy> Guard<E> {
-    /// Starts on an existing database. `nonce_lifetime` is how long an
-    /// issued nonce may be used.
-    pub fn open(db: Db, entropy: E, nonce_lifetime: Duration) -> Result<Self, DbError> {
+    /// Starts on an existing database.
+    pub fn open(db: Db, entropy: E, settings: Settings) -> Result<Self, DbError> {
         let instance = db.instance()?;
         Ok(Self {
             db,
             instance,
-            nonces: NonceTable::new(nonce_lifetime),
+            nonces: NonceTable::new(settings.nonce_lifetime),
             entropy,
+            settings,
+            pairing: None,
         })
     }
 
@@ -168,18 +195,19 @@ impl<E: Entropy> Guard<E> {
             .db
             .conn
             .query_row(
-                "SELECT public_key, added_by, revoked_at FROM devices WHERE id = ?1",
+                "SELECT public_key, added_by, revoked_at, name FROM devices WHERE id = ?1",
                 [id.as_bytes().as_slice()],
                 |row| {
                     Ok((
                         row.get::<_, Vec<u8>>(0)?,
                         row.get::<_, Option<Vec<u8>>>(1)?,
                         row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((key, added_by, revoked_at)) = row else {
+        let Some((key, added_by, revoked_at, name)) = row else {
             return Ok(None);
         };
         // What is stored was checked when it was stored; if it doesn't read
@@ -200,6 +228,7 @@ impl<E: Entropy> Guard<E> {
         Ok(Some(Device {
             id,
             key,
+            name,
             added_by,
             revoked: revoked_at.is_some(),
         }))
@@ -214,15 +243,25 @@ impl<E: Entropy> Guard<E> {
         }
     }
 
-    /// Adds a device from the host terminal. Only when no device on the
-    /// roster can sign: the first device, or after every device was lost and
-    /// revoked. Otherwise a new device needs an existing device's signature.
-    pub fn enroll_from_terminal(
+    /// How many devices on the roster can sign.
+    pub(crate) fn able_devices(&self) -> Result<i64, Denied> {
+        Ok(self.db.conn.query_row(
+            "SELECT count(*) FROM devices WHERE revoked_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Puts a device on the roster by way of the host terminal's pairing
+    /// link. Only when no device on the roster can sign: the first device,
+    /// or after every device was lost and revoked. Otherwise a new device
+    /// needs an existing device's signature.
+    pub(crate) fn register_first(
         &mut self,
-        public_key: &[u8],
+        key: &DeviceKey,
+        name: &str,
         now: Now,
     ) -> Result<DeviceId, Denied> {
-        let key = DeviceKey::from_bytes(public_key).ok_or(Denied::BadKey)?;
         let id = key.device_id();
         let tx = self
             .db
@@ -246,10 +285,12 @@ impl<E: Entropy> Guard<E> {
             return Err(Denied::KnownDevice);
         }
         tx.execute(
-            "INSERT INTO devices (id, public_key, added_by, added_at) VALUES (?1, ?2, NULL, ?3)",
+            "INSERT INTO devices (id, public_key, name, added_by, added_at) \
+             VALUES (?1, ?2, ?3, NULL, ?4)",
             rusqlite::params![
                 id.as_bytes().as_slice(),
                 key.as_bytes().as_slice(),
+                name,
                 now.unix_seconds
             ],
         )?;
@@ -424,21 +465,73 @@ impl<E: Entropy> Guard<E> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::db::tests::TempDir;
     use crate::key::tests::TestDevice;
 
-    /// Repeatable "random" bytes: a counter.
-    struct Counter(u64);
+    /// Repeatable "random" bytes: a counter. It can be told to run dry
+    /// after a number of fills.
+    pub(crate) struct Counter {
+        count: u64,
+        left: u64,
+    }
+
+    impl Counter {
+        pub(crate) fn new() -> Self {
+            Self {
+                count: 0,
+                left: u64::MAX,
+            }
+        }
+    }
 
     impl Entropy for Counter {
         fn fill(&mut self, out: &mut [u8]) -> bool {
-            self.0 += 1;
+            if self.left == 0 {
+                return false;
+            }
+            self.left -= 1;
+            self.count += 1;
             for (index, byte) in out.iter_mut().enumerate() {
-                *byte = (self.0 >> ((index % 8) * 8)) as u8 ^ index as u8;
+                *byte = (self.count >> ((index % 8) * 8)) as u8 ^ index as u8;
             }
             true
+        }
+    }
+
+    pub(crate) const ORIGIN: &str = "https://console.example";
+
+    pub(crate) fn settings() -> Settings {
+        Settings {
+            nonce_lifetime: LIFE,
+            pairing_lifetime: PAIRING_LIFE,
+            console_origin: ORIGIN.to_owned(),
+        }
+    }
+
+    impl Guard<Counter> {
+        /// Pairs a device the way the first device is paired: a link from
+        /// the terminal, then an honest page's request. The private key is
+        /// looked up among the test devices by the public key.
+        pub(crate) fn enroll_from_terminal(
+            &mut self,
+            public_key: &[u8],
+            now: Now,
+        ) -> Result<DeviceId, Denied> {
+            let link = self.start_pairing(now)?;
+            let device = (1..=9)
+                .map(TestDevice::new)
+                .find(|device| device.key.as_bytes().as_slice() == public_key);
+            let request = crate::pairing::tests::request_for(
+                self.instance,
+                ORIGIN,
+                &link,
+                public_key,
+                device.as_ref(),
+                "test device",
+            );
+            self.pair(&request, now).map(|paired| paired.device)
         }
     }
 
@@ -450,22 +543,23 @@ mod tests {
         }
     }
 
-    const LIFE: Duration = Duration::from_secs(120);
+    pub(crate) const LIFE: Duration = Duration::from_secs(120);
+    pub(crate) const PAIRING_LIFE: Duration = Duration::from_secs(600);
 
-    fn at(seconds: u64) -> Now {
+    pub(crate) fn at(seconds: u64) -> Now {
         Now {
             monotonic: Duration::from_secs(seconds),
             unix_seconds: 1_796_000_000 + seconds as i64,
         }
     }
 
-    fn guard_in(dir: &TempDir, instance: u8) -> Guard<Counter> {
+    pub(crate) fn guard_in(dir: &TempDir, instance: u8) -> Guard<Counter> {
         Db::create(&dir.db(), InstanceId::from_bytes([instance; 16])).unwrap();
         reopen(dir)
     }
 
-    fn reopen(dir: &TempDir) -> Guard<Counter> {
-        Guard::open(Db::open(&dir.db()).unwrap(), Counter(0), LIFE).unwrap()
+    pub(crate) fn reopen(dir: &TempDir) -> Guard<Counter> {
+        Guard::open(Db::open(&dir.db()).unwrap(), Counter::new(), settings()).unwrap()
     }
 
     /// A guard with one enrolled device.
@@ -510,12 +604,6 @@ mod tests {
             Err(Denied::DevicesExist)
         );
         assert_eq!(guard.device(second.key.device_id()), Ok(None));
-        // Not a key, or not in the accepted form.
-        assert_eq!(
-            guard.enroll_from_terminal(&[4u8; 65], at(1)),
-            Err(Denied::BadKey)
-        );
-        assert_eq!(guard.enroll_from_terminal(&[], at(1)), Err(Denied::BadKey));
     }
 
     #[test]
@@ -743,7 +831,7 @@ mod tests {
             .db
             .conn
             .execute(
-                "INSERT INTO devices (id, public_key, added_by, added_at) VALUES (?1, ?2, ?3, 0)",
+                "INSERT INTO devices (id, public_key, name, added_by, added_at) VALUES (?1, ?2, 'lost', ?3, 0)",
                 rusqlite::params![
                     lost.key.device_id().as_bytes().as_slice(),
                     lost.key.as_bytes().as_slice(),
@@ -864,19 +952,39 @@ mod tests {
     }
 
     #[test]
-    fn without_random_bytes_no_nonce_is_issued() {
+    fn without_random_bytes_nothing_is_issued() {
+        // No pairing link.
         let dir = TempDir::new();
         Db::create(&dir.db(), InstanceId::from_bytes([1; 16])).unwrap();
-        let mut guard = Guard::open(Db::open(&dir.db()).unwrap(), Broken, LIFE).unwrap();
-        let device = TestDevice::new(1);
-        let id = guard
-            .enroll_from_terminal(device.key.as_bytes(), at(0))
-            .unwrap();
+        let mut dry = Guard::open(Db::open(&dir.db()).unwrap(), Broken, settings()).unwrap();
+        assert_eq!(dry.start_pairing(at(0)), Err(Denied::NoEntropy));
+        drop(dry);
+
+        // No nonce, once the source runs dry after pairing.
+        let (mut guard, device) = with_device(&TempDir::new());
+        let id = device.key.device_id();
         let number = guard.pause(at(1)).unwrap();
+        guard.entropy.left = 0;
         assert_eq!(
             guard.request_nonce(id, Action::Resume { pause: number }, at(2)),
             Err(Denied::NoEntropy)
         );
+        // A link needs two fills; one is not enough, and no half-made link
+        // is left open.
+        let (mut other, lost) = with_device(&TempDir::new());
+        let lost_id = lost.key.device_id();
+        sign_and_act(
+            &mut other,
+            &lost,
+            Action::RevokeDevice { target: lost_id },
+            at(1),
+        )
+        .unwrap();
+        other.entropy.left = 1;
+        assert_eq!(other.start_pairing(at(2)), Err(Denied::NoEntropy));
+        // The failed attempt left nothing behind that the next one trips on.
+        other.entropy.left = u64::MAX;
+        assert!(other.start_pairing(at(3)).is_ok());
     }
 
     #[test]

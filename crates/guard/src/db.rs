@@ -37,6 +37,8 @@ CREATE TABLE meta (
 CREATE TABLE devices (
     id               BLOB PRIMARY KEY CHECK (length(id) = 32),
     public_key       BLOB NOT NULL CHECK (length(public_key) = 65),
+    -- What the user called it. Text from outside: shown as plain text.
+    name             TEXT NOT NULL,
     -- NULL: added from the host terminal. Otherwise the device that signed.
     added_by         BLOB,
     added_at         INTEGER NOT NULL,
