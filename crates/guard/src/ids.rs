@@ -106,6 +106,12 @@ id_type!(
     SwitchId,
     16
 );
+id_type!(
+    /// Identifies a connection: an account or service the installation uses.
+    /// Used once, also after the connection is deleted.
+    ConnectionId,
+    16
+);
 
 impl DeviceId {
     /// The identifier of the device with this public key.

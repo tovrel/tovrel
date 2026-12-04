@@ -19,11 +19,12 @@
 //! - `guard`: the device roster, revoking a device, pausing without a
 //!   signature and resuming with one;
 //! - `workspace`: workspaces, their starts, and the one-way move from open
-//!   to private.
+//!   to private;
+//! - `connection`: connections, their states, and creating, enabling,
+//!   disabling and deleting one with a device's signature.
 //!
-//! Not here yet: actions and verdicts, approval
-//! cards and manifests, grants,
-//! sign-in, the rest of the activity log (content, retention, the file), the
+//! Not here yet: actions and verdicts, approval cards and manifests,
+//! grants, sign-in, changing a connection or entering its secret, the rest of the activity log (content, retention, the file), the
 //! small separate store for pausing when the disk is full, and any interface
 //! to other services.
 
@@ -31,6 +32,7 @@
 
 pub mod add;
 pub mod commit;
+pub mod connection;
 pub mod db;
 pub mod guard;
 pub mod ids;

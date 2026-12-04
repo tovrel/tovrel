@@ -15,15 +15,15 @@
 //!   where the meaning depends on current state (which pause), that state.
 //!
 //! Only the actions that exist so far are here. Which actions sign what is
-//! in the design's table; several rows are waiting for a decision about
-//! salted commitments and are not implemented.
+//! in the design's table. Where the content may be deleted later, the body
+//! holds a salted commitment to it and never the content or a plain hash.
 
 use std::collections::BTreeMap;
 
 use tovrel_brand::PRODUCT_ID;
 use tovrel_manifest::{Int, Key, Value, encode};
 
-use crate::ids::{DeviceId, InstanceId, Nonce};
+use crate::ids::{ConnectionId, DeviceId, InstanceId, Nonce};
 
 fn hex(bytes: &[u8]) -> String {
     use core::fmt::Write as _;
@@ -57,6 +57,34 @@ pub enum Action {
         /// doesn't lift a later one.
         pause: u64,
     },
+    /// Create a connection.
+    CreateConnection {
+        /// The identifier the guard chose for it.
+        connection: ConnectionId,
+        /// The salted commitment to its kind and settings.
+        config: [u8; 32],
+    },
+    /// Enable a connection that was disabled.
+    EnableConnection {
+        /// The connection.
+        connection: ConnectionId,
+        /// The commitment to the configuration the user saw.
+        config: [u8; 32],
+    },
+    /// Disable a connection.
+    DisableConnection {
+        /// The connection.
+        connection: ConnectionId,
+        /// The commitment to the configuration the user saw.
+        config: [u8; 32],
+    },
+    /// Delete a connection.
+    DeleteConnection {
+        /// The connection.
+        connection: ConnectionId,
+        /// The commitment to the configuration the user saw.
+        config: [u8; 32],
+    },
 }
 
 impl Action {
@@ -66,6 +94,10 @@ impl Action {
             Self::RevokeDevice { .. } => "device-revoke",
             Self::AddDevice { .. } => "device-add",
             Self::Resume { .. } => "resume",
+            Self::CreateConnection { .. } => "connection-create",
+            Self::EnableConnection { .. } => "connection-enable",
+            Self::DisableConnection { .. } => "connection-disable",
+            Self::DeleteConnection { .. } => "connection-delete",
         };
         format!("{PRODUCT_ID}/{name}/v1")
     }
@@ -92,6 +124,14 @@ impl Action {
                 // The only scope so far. Resuming one task will be another
                 // value here, not another shape.
                 body.insert(Key::new("scope")?, Value::Str("all".to_owned()));
+            }
+            // The four differ only in their purpose.
+            Self::CreateConnection { connection, config }
+            | Self::EnableConnection { connection, config }
+            | Self::DisableConnection { connection, config }
+            | Self::DeleteConnection { connection, config } => {
+                body.insert(Key::new("connection")?, Value::Str(connection.to_string()));
+                body.insert(Key::new("config_commitment")?, Value::Str(hex(&config)));
             }
         }
         Some(Value::Object(body))
@@ -223,5 +263,47 @@ mod tests {
             assert!(purpose.starts_with(&format!("{PRODUCT_ID}/")));
             assert!(purpose.ends_with("/v1"));
         }
+    }
+
+    /// The four changes to a connection carry the same body, so only the
+    /// purpose keeps a signature for one from being a signature for another.
+    #[test]
+    fn the_changes_to_a_connection_differ_only_in_purpose_and_do_differ() {
+        let connection = ConnectionId::from_bytes([0x44; 16]);
+        let config = [0x55; 32];
+        let actions = [
+            Action::CreateConnection { connection, config },
+            Action::EnableConnection { connection, config },
+            Action::DisableConnection { connection, config },
+            Action::DeleteConnection { connection, config },
+        ];
+        assert_eq!(
+            String::from_utf8(bytes(Action::DisableConnection { connection, config })).unwrap(),
+            format!(
+                "{{\"body\":{{\"config_commitment\":\"{}\",\"connection\":\"{}\"}},\"device\":\"{}\",\"instance\":\"{}\",\"nonce\":\"{}\",\"purpose\":\"{PRODUCT_ID}/connection-disable/v1\"}}",
+                "55".repeat(32),
+                "44".repeat(16),
+                "22".repeat(32),
+                "11".repeat(16),
+                "33".repeat(16),
+            )
+        );
+        let mut purposes = std::collections::HashSet::new();
+        let mut signed = std::collections::HashSet::new();
+        for action in actions {
+            assert!(purposes.insert(action.purpose()));
+            assert!(signed.insert(bytes(action)));
+        }
+        // Another connection, or another configuration, is other bytes.
+        let other = Action::DisableConnection {
+            connection: ConnectionId::from_bytes([0x45; 16]),
+            config,
+        };
+        assert!(signed.insert(bytes(other)));
+        let other = Action::DisableConnection {
+            connection,
+            config: [0x56; 32],
+        };
+        assert!(signed.insert(bytes(other)));
     }
 }

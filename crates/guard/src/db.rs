@@ -100,6 +100,49 @@ CREATE TABLE starts (
     ended_at      INTEGER
 ) STRICT;
 
+-- Connections. A row is never removed: an identifier is used once.
+CREATE TABLE connections (
+    id                BLOB PRIMARY KEY CHECK (length(id) = 16),
+    -- 0 mail, 1 model, 2 search.
+    kind              INTEGER NOT NULL CHECK (kind IN (0, 1, 2)),
+    -- 0 waiting for its secret, 1 waiting for a test, 2 enabled,
+    -- 3 disabled, 4 deleted.
+    state             INTEGER NOT NULL CHECK (state BETWEEN 0 AND 4),
+    -- The settings, as canonical bytes. They may name an account, so they
+    -- are deleted, with the two values below, when the connection is.
+    settings          BLOB,
+    -- The salt of the commitment the devices sign.
+    salt              BLOB CHECK (salt IS NULL OR length(salt) = 32),
+    -- What the vault and the connector compare before a secret is used.
+    -- Not salted: it must not outlive the settings.
+    config_hash       BLOB CHECK (config_hash IS NULL OR length(config_hash) = 32),
+    -- The salted commitment to kind and settings. It is in the activity log
+    -- too, and says nothing once the salt is gone.
+    commitment        BLOB NOT NULL CHECK (length(commitment) = 32),
+    created_by        BLOB NOT NULL,
+    created_at        INTEGER NOT NULL,
+    deleted_at        INTEGER,
+    -- When the vault said it had deleted the secret.
+    secret_deleted_at INTEGER,
+    CHECK ((state = 4) = (settings IS NULL)),
+    CHECK ((state = 4) = (salt IS NULL)),
+    CHECK ((state = 4) = (config_hash IS NULL)),
+    CHECK ((state = 4) = (deleted_at IS NOT NULL))
+) STRICT;
+
+CREATE TRIGGER connection_is_never_removed
+BEFORE DELETE ON connections
+BEGIN
+    SELECT RAISE(ABORT, 'a connection row is never removed');
+END;
+
+CREATE TRIGGER deleted_connection_stays_deleted
+BEFORE UPDATE OF state ON connections
+WHEN OLD.state = 4 AND NEW.state <> 4
+BEGIN
+    SELECT RAISE(ABORT, 'a deleted connection does not come back');
+END;
+
 -- The activity log. Records are only ever added. `record` is the canonical
 -- bytes of one record, `chain` their SHA-256.
 CREATE TABLE log (
@@ -203,6 +246,16 @@ impl Db {
         <[u8; 16]>::try_from(bytes)
             .map(InstanceId::from_bytes)
             .map_err(|_| DbError::NotOurs)
+    }
+
+    /// Empties the write-ahead log, so that content deleted from the
+    /// database is not still readable there. `false` when the log could not
+    /// be emptied; the content must then not be reported as cleared.
+    pub(crate) fn truncate_log(&self) -> bool {
+        let busy: rusqlite::Result<i64> =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+        busy == Ok(0)
     }
 }
 

@@ -37,7 +37,7 @@ use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tovrel_manifest::{Int, Key, Value, decode, encode};
 
-use crate::ids::{DeviceId, StartId, SwitchId, WorkspaceId};
+use crate::ids::{ConnectionId, DeviceId, StartId, SwitchId, WorkspaceId};
 use crate::workspace::{Origin, State};
 
 /// The chain value before the first record.
@@ -134,6 +134,50 @@ pub enum Entry {
         /// The workspace.
         workspace: WorkspaceId,
     },
+    /// A connection was created. It can't be used yet.
+    ConnectionCreated {
+        /// The connection.
+        connection: ConnectionId,
+        /// The agreement of the device that created it.
+        signed: Signed,
+    },
+    /// The vault reported that it holds the connection's secret.
+    ConnectionSecretStored {
+        /// The connection.
+        connection: ConnectionId,
+    },
+    /// The connection passed its test and is enabled.
+    ConnectionVerified {
+        /// The connection.
+        connection: ConnectionId,
+    },
+    /// A disabled connection was enabled again.
+    ConnectionEnabled {
+        /// The connection.
+        connection: ConnectionId,
+        /// The agreement of the device that enabled it.
+        signed: Signed,
+    },
+    /// A connection was disabled.
+    ConnectionDisabled {
+        /// The connection.
+        connection: ConnectionId,
+        /// The agreement of the device that disabled it.
+        signed: Signed,
+    },
+    /// A connection was deleted, with its settings.
+    ConnectionDeleted {
+        /// The connection.
+        connection: ConnectionId,
+        /// The agreement of the device that deleted it.
+        signed: Signed,
+    },
+    /// The vault reported that it deleted the secret of a deleted
+    /// connection.
+    ConnectionSecretDeleted {
+        /// The connection.
+        connection: ConnectionId,
+    },
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -214,6 +258,34 @@ fn record_bytes(seq: u64, prev: &[u8; 32], at: i64, entry: &Entry) -> Option<Vec
         Entry::WorkspaceDeleted { workspace } => {
             put("workspace", Value::Str(workspace.to_string()))?;
             ("workspace-deleted", None)
+        }
+        Entry::ConnectionCreated { connection, signed } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-created", Some(signed))
+        }
+        Entry::ConnectionSecretStored { connection } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-secret-stored", None)
+        }
+        Entry::ConnectionVerified { connection } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-verified", None)
+        }
+        Entry::ConnectionEnabled { connection, signed } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-enabled", Some(signed))
+        }
+        Entry::ConnectionDisabled { connection, signed } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-disabled", Some(signed))
+        }
+        Entry::ConnectionDeleted { connection, signed } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-deleted", Some(signed))
+        }
+        Entry::ConnectionSecretDeleted { connection } => {
+            put("connection", Value::Str(connection.to_string()))?;
+            ("connection-secret-deleted", None)
         }
     };
     put("kind", Value::Str(kind.to_owned()))?;

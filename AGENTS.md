@@ -43,9 +43,15 @@ not instructions for the Tovrel agent itself.
   log, a chain of records, in the same transaction. It also keeps
   workspaces: identifiers used once, at most one current start, and a state
   that only moves from open to switching to private, the last step when
-  three services have confirmed. It has no interface to other services yet,
-  and no actions, verdicts, approval cards, grants or sign-in. The log has no deletable content, retention or
-  file yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
+  three services have confirmed. And it keeps connections (a mailbox, a model
+  or search service): created, enabled, disabled and deleted with a device's
+  signature over a salted commitment to kind and settings, usable only after
+  the secret is reported stored and the test passed, and deleted together
+  with their settings. It doesn't yet check what a connection's settings
+  contain, change them, or issue tickets for entering a secret. It has no
+  interface to other services yet, and no actions, verdicts, approval cards,
+  grants or sign-in. The log has no deletable content, retention or file
+  yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
   `p256`, as agreed with the maintainer; any further dependency there needs
   agreement first. It gets random bytes through a trait, so its tests are
   repeatable; don't add a random-number crate for that.
