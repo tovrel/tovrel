@@ -64,6 +64,14 @@ pub enum Entry {
         /// The new device.
         device: DeviceId,
     },
+    /// A device was added because an existing device agreed to it.
+    DeviceAdded {
+        /// The new device.
+        device: DeviceId,
+        /// The agreement of the device that added it. It covers the new
+        /// public key and a commitment to the name, not the name.
+        signed: Signed,
+    },
     /// A device was revoked.
     DeviceRevoked {
         /// The device that was revoked.
@@ -110,6 +118,10 @@ fn record_bytes(seq: u64, prev: &[u8; 32], at: i64, entry: &Entry) -> Option<Vec
             put("device", Value::Str(device.to_string()))?;
             put("by", Value::Str("terminal".to_owned()))?;
             ("device-enrolled", None)
+        }
+        Entry::DeviceAdded { device, signed } => {
+            put("device", Value::Str(device.to_string()))?;
+            ("device-added", Some(signed))
         }
         Entry::DeviceRevoked { target, signed } => {
             put("device", Value::Str(target.to_string()))?;

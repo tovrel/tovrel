@@ -25,6 +25,15 @@ use tovrel_manifest::{Int, Key, Value, encode};
 
 use crate::ids::{DeviceId, InstanceId, Nonce};
 
+fn hex(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 /// An action a device can sign for. Each has its own purpose string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -32,6 +41,15 @@ pub enum Action {
     RevokeDevice {
         /// The device to revoke.
         target: DeviceId,
+    },
+    /// Add a device.
+    AddDevice {
+        /// The new device's public key. It names the device; it is not a
+        /// secret.
+        public_key: [u8; 65],
+        /// The salted commitment to the name the user gave it. The name
+        /// itself is not signed.
+        name_commitment: [u8; 32],
     },
     /// Lift a pause of everything.
     Resume {
@@ -46,6 +64,7 @@ impl Action {
     pub fn purpose(&self) -> String {
         let name = match self {
             Self::RevokeDevice { .. } => "device-revoke",
+            Self::AddDevice { .. } => "device-add",
             Self::Resume { .. } => "resume",
         };
         format!("{PRODUCT_ID}/{name}/v1")
@@ -57,6 +76,16 @@ impl Action {
         match *self {
             Self::RevokeDevice { target } => {
                 body.insert(Key::new("target")?, Value::Str(target.to_string()));
+            }
+            Self::AddDevice {
+                public_key,
+                name_commitment,
+            } => {
+                body.insert(Key::new("public_key")?, Value::Str(hex(&public_key)));
+                body.insert(
+                    Key::new("name_commitment")?,
+                    Value::Str(hex(&name_commitment)),
+                );
             }
             Self::Resume { pause } => {
                 body.insert(Key::new("pause")?, Value::Int(Int::new(pause)?));

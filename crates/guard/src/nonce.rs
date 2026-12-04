@@ -83,6 +83,11 @@ impl NonceTable {
         Ok(())
     }
 
+    /// Whether a nonce is held (alive, or expired and not yet dropped).
+    pub fn contains(&self, nonce: Nonce) -> bool {
+        self.live.contains_key(&nonce)
+    }
+
     /// Uses a nonce up. Call it only after [`NonceTable::check`] and the
     /// signature check have both passed, and before the action takes effect.
     pub fn consume(&mut self, nonce: Nonce) {

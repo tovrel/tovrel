@@ -18,10 +18,13 @@
 //! Pausing needs no signature, so that it still works when a device is lost.
 //! Lifting a pause does.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
+use crate::add::PendingName;
+use crate::commit;
 use crate::db::{Db, DbError};
 use crate::ids::{DeviceId, InstanceId, Nonce};
 use crate::key::{DeviceKey, SIGNATURE_LEN};
@@ -89,6 +92,9 @@ pub enum Denied {
     NotCurrentPause,
     /// The action can't be put into signed bytes.
     Unencodable,
+    /// This action needs content the guard must be given first; it has its
+    /// own request.
+    NeedsContent,
     /// Random bytes could not be had.
     NoEntropy,
     /// The database refused. Nothing was changed.
@@ -112,6 +118,7 @@ impl core::fmt::Display for Denied {
             Self::BadSignature => "signature does not verify",
             Self::NotCurrentPause => "not the current pause",
             Self::Unencodable => "action can't be encoded",
+            Self::NeedsContent => "this action has its own request",
             Self::NoEntropy => "no random bytes",
             Self::Storage => "the database refused",
         })
@@ -168,6 +175,7 @@ pub struct Guard<E: Entropy> {
     pub(crate) entropy: E,
     pub(crate) settings: Settings,
     pub(crate) pairing: Option<crate::pairing::Open>,
+    pub(crate) pending_names: HashMap<Nonce, PendingName>,
 }
 
 impl<E: Entropy> Guard<E> {
@@ -181,6 +189,7 @@ impl<E: Entropy> Guard<E> {
             entropy,
             settings,
             pairing: None,
+            pending_names: HashMap::new(),
         })
     }
 
@@ -235,7 +244,7 @@ impl<E: Entropy> Guard<E> {
     }
 
     /// A device that may sign: on the roster and not revoked.
-    fn active_device(&self, id: DeviceId) -> Result<Device, Denied> {
+    pub(crate) fn active_device(&self, id: DeviceId) -> Result<Device, Denied> {
         match self.device(id)? {
             None => Err(Denied::UnknownDevice),
             Some(device) if device.revoked => Err(Denied::RevokedDevice),
@@ -355,6 +364,21 @@ impl<E: Entropy> Guard<E> {
                     Some(None) => Ok(()),
                 }
             }
+            Action::AddDevice { public_key, .. } => {
+                // Not on the roster in any state: a revoked device doesn't
+                // come back under the same key.
+                let id = DeviceId::of_public_key(&public_key);
+                let known: i64 = conn.query_row(
+                    "SELECT count(*) FROM devices WHERE id = ?1",
+                    [id.as_bytes().as_slice()],
+                    |row| row.get(0),
+                )?;
+                if known == 0 {
+                    Ok(())
+                } else {
+                    Err(Denied::KnownDevice)
+                }
+            }
             Action::Resume { pause } => {
                 let current: Option<i64> = conn.query_row(
                     "SELECT max(number) FROM pauses WHERE lifted_at IS NULL",
@@ -374,6 +398,20 @@ impl<E: Entropy> Guard<E> {
     /// bytes the device is to sign. An action that doesn't fit the current
     /// state gets none.
     pub fn request_nonce(
+        &mut self,
+        device: DeviceId,
+        action: Action,
+        now: Now,
+    ) -> Result<(Nonce, Vec<u8>), Denied> {
+        match action {
+            Action::RevokeDevice { .. } | Action::Resume { .. } => self.issue(device, action, now),
+            // The guard has to be given the name first.
+            Action::AddDevice { .. } => Err(Denied::NeedsContent),
+        }
+    }
+
+    /// Issues a nonce for an action that fits the current state.
+    pub(crate) fn issue(
         &mut self,
         device: DeviceId,
         action: Action,
@@ -413,6 +451,25 @@ impl<E: Entropy> Guard<E> {
         if !signer.key.verify(&signed, signature) {
             return Err(Denied::BadSignature);
         }
+        // For a new device: the name and salt the guard stored when it made
+        // the offer. They must still give the commitment that was signed.
+        let new_device = match action {
+            Action::AddDevice {
+                public_key,
+                name_commitment,
+            } => {
+                let pending = self
+                    .pending_names
+                    .get(&nonce)
+                    .ok_or(Denied::Nonce(NonceError::Unknown))?;
+                if commit::device_name(&pending.salt, &pending.name) != Some(name_commitment) {
+                    return Err(Denied::Storage);
+                }
+                let key = DeviceKey::from_bytes(&public_key).ok_or(Denied::BadKey)?;
+                Some((key, pending.name.clone(), pending.salt))
+            }
+            Action::RevokeDevice { .. } | Action::Resume { .. } => None,
+        };
 
         let tx = self
             .db
@@ -424,6 +481,21 @@ impl<E: Entropy> Guard<E> {
                 tx.execute(
                     "UPDATE devices SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
                     rusqlite::params![now.unix_seconds, target.as_bytes().as_slice()],
+                )?;
+            }
+            Action::AddDevice { .. } => {
+                let (key, name, salt) = new_device.as_ref().ok_or(Denied::Storage)?;
+                tx.execute(
+                    "INSERT INTO devices (id, public_key, name, name_salt, added_by, added_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        key.device_id().as_bytes().as_slice(),
+                        key.as_bytes().as_slice(),
+                        name,
+                        salt.as_slice(),
+                        device.as_bytes().as_slice(),
+                        now.unix_seconds
+                    ],
                 )?;
             }
             Action::Resume { pause } => {
@@ -445,6 +517,10 @@ impl<E: Entropy> Guard<E> {
         };
         let entry = match action {
             Action::RevokeDevice { target } => Entry::DeviceRevoked { target, signed },
+            Action::AddDevice { public_key, .. } => Entry::DeviceAdded {
+                device: DeviceId::of_public_key(&public_key),
+                signed,
+            },
             Action::Resume { pause } => Entry::Resumed { pause, signed },
         };
         log::append(&tx, now.unix_seconds, &entry)?;
@@ -455,6 +531,7 @@ impl<E: Entropy> Guard<E> {
         tx.commit()?;
 
         self.nonces.consume(nonce);
+        self.pending_names.remove(&nonce);
         if let Action::RevokeDevice { target } = action {
             // Whatever the revoked device was about to sign is void too.
             self.nonces.void_device(target);

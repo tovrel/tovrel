@@ -39,6 +39,10 @@ CREATE TABLE devices (
     public_key       BLOB NOT NULL CHECK (length(public_key) = 65),
     -- What the user called it. Text from outside: shown as plain text.
     name             TEXT NOT NULL,
+    -- The salt of the commitment to the name that the adding device
+    -- signed. Deleted together with the name. NULL for a device paired
+    -- through the terminal's link, where no device signed for the name.
+    name_salt        BLOB CHECK (name_salt IS NULL OR length(name_salt) = 32),
     -- NULL: added from the host terminal. Otherwise the device that signed.
     added_by         BLOB,
     added_at         INTEGER NOT NULL,

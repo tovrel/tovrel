@@ -14,18 +14,21 @@
 //! - `db`: the guard's SQLite database and its settings;
 //! - `log`: the activity log, a chain of records written with each decision;
 //! - `pairing`: the first device, through a link from the host terminal;
+//! - `commit`: salted commitments, for content that may be deleted later;
+//! - `add`: adding a device with an existing device's signature;
 //! - `guard`: the device roster, revoking a device, pausing without a
 //!   signature and resuming with one.
 //!
 //! Not here yet: workspaces and their states, actions and verdicts, approval
-//! cards and manifests, grants, adding a device by an existing device's
-//! signature,
+//! cards and manifests, grants,
 //! sign-in, the rest of the activity log (content, retention, the file), the
 //! small separate store for pausing when the disk is full, and any interface
 //! to other services.
 
 #![forbid(unsafe_code)]
 
+pub mod add;
+pub mod commit;
 pub mod db;
 pub mod guard;
 pub mod ids;
