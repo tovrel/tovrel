@@ -137,7 +137,8 @@ fn carry_out(request: Request, following: &mut Vec<WorkspaceId>) -> Response {
             Err(error) => answer_for(Err(error)),
         },
         Request::SetImage { workspace, image } => answer_for(launcher.set_image(workspace, image)),
-        Request::SetDiskLimit { .. } | Request::Delete { .. } => Response::Unsupported,
+        Request::Delete { workspace } => answer_for(launcher.delete(workspace)),
+        Request::SetDiskLimit { .. } => Response::Unsupported,
     }
 }
 

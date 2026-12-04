@@ -16,9 +16,11 @@
 //!   kernel shows it empty;
 //! - **supervise** is what systemd runs. See [`Launcher::supervise`].
 //!
-//! Not here yet: reading requests from a socket, disk quotas, resource
-//! limits on the unit (their values need a source first), checking the image
-//! and the gVisor files against recorded hashes, and deleting a workspace.
+//! Further operations: query, list, set image and delete.
+//!
+//! Not here yet: disk quotas, resource limits on the unit (their values need
+//! a source first), and checking the image and the gVisor files against
+//! recorded hashes.
 
 use std::fs;
 use std::io;
@@ -570,6 +572,150 @@ impl Launcher {
         Ok(())
     }
 
+    /// Deletes a workspace: its files, the directories of its starts and its
+    /// lock file. Its record stays, marked deleted, so that its identifier,
+    /// host IDs and project ID are never used again.
+    ///
+    /// Nothing of the workspace may be running. The record is marked
+    /// "deleting" on disk before anything is removed, and "deleted" only
+    /// after everything is gone; a deletion that fails part way stays
+    /// "deleting" and can be asked for again.
+    ///
+    /// Root does not go into the workspace's own directories. A helper
+    /// process does, after giving up host root exactly as a supervisor does:
+    /// inside the workspace's user namespace it may pass every permission
+    /// check on the workspace's own files (a workspace can make a directory
+    /// unreadable even to its owner) and on nothing else. Root then removes
+    /// the directories themselves, which must be empty by then, one by one
+    /// and never recursively.
+    pub fn delete(&self, workspace: WorkspaceId) -> Result<(), OpError> {
+        let record = self.store.load(workspace)?;
+        match record.state {
+            WorkspaceState::Deleted => return Ok(()),
+            WorkspaceState::Deleting => {}
+            WorkspaceState::Usable => match record.last_start.map(|last| last.outcome) {
+                None
+                | Some(StartOutcome::Prepared | StartOutcome::Stopped | StartOutcome::Failed) => {}
+                Some(StartOutcome::Started | StartOutcome::StopUnconfirmed) => {
+                    return Err(OpError::Refused("the workspace is not confirmed stopped"));
+                }
+            },
+        }
+        // Held to the end, so that no supervisor can start meanwhile.
+        let lock_path = self.lock_path(workspace);
+        let lock = match WorkspaceLock::try_acquire(&lock_path) {
+            Ok(lock) => Some(lock),
+            // A deletion that got as far as removing the lock file.
+            Err(LockError::Missing) if record.state == WorkspaceState::Deleting => None,
+            Err(LockError::Held) => return Err(OpError::Refused("the workspace is in use")),
+            Err(error) => return Err(error.into()),
+        };
+        if self.has_processes(workspace)? {
+            return Err(OpError::Refused("the workspace has processes"));
+        }
+        self.store
+            .update(workspace, |record| record.state = WorkspaceState::Deleting)?;
+
+        // The helper empties what belongs to the workspace.
+        let helper = Command::new("/proc/self/exe")
+            .env_clear()
+            .arg(CLEAN_HELPER_ARG)
+            .arg(workspace.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()?;
+        if !helper.success() {
+            return Err(OpError::Refused(
+                "the workspace's files could not be removed",
+            ));
+        }
+
+        // Root removes the now-empty directories, by name, inside
+        // directories only root can change. `remove_dir` fails on anything
+        // that isn't an empty directory, and never follows a link.
+        let gone = |result: io::Result<()>| match result {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            Ok(()) | Err(_) => Ok(()),
+        };
+        let data = Path::new(&self.config.data_root).join(workspace.to_string());
+        gone(fs::remove_dir(data.join("files")))?;
+        gone(fs::remove_dir(data.join("tmp")))?;
+        gone(fs::remove_dir(&data))?;
+        let run = Path::new(&self.config.run_root).join(workspace.to_string());
+        for start_dir in start_dirs(&run)? {
+            gone(fs::remove_dir(start_dir.join("state")))?;
+            gone(fs::remove_file(
+                start_dir.join("bundle").join("config.json"),
+            ))?;
+            gone(fs::remove_dir(start_dir.join("bundle")))?;
+            // The services remove their own sockets; root doesn't reach into
+            // a directory a service owns. A socket left behind stops the
+            // deletion here, and it can be asked for again.
+            gone(fs::remove_dir(start_dir.join("host")))?;
+            gone(fs::remove_dir(start_dir.join("net")))?;
+            gone(fs::remove_dir(&start_dir))?;
+        }
+        gone(fs::remove_dir(&run))?;
+
+        if self.has_processes(workspace)? {
+            return Err(OpError::Refused("the workspace has processes"));
+        }
+        self.store
+            .update(workspace, |record| record.state = WorkspaceState::Deleted)?;
+        // Last, and only now that nothing of the workspace exists.
+        gone(fs::remove_file(&lock_path))?;
+        drop(lock);
+        Ok(())
+    }
+
+    /// The body of the helper that empties a workspace's own directories.
+    /// It runs in a process of its own, single-threaded and as root, started
+    /// by [`Launcher::delete`] and by nothing else.
+    fn clean(&self, workspace: WorkspaceId) -> Result<(), OpError> {
+        let record = self.store.load(workspace)?;
+        if record.state != WorkspaceState::Deleting {
+            return Err(OpError::Refused("workspace is not being deleted"));
+        }
+        let ids = self.ids(&record)?;
+        // Everything that needs root's eyes is looked at first: which
+        // directories there are, and that each is the workspace's own.
+        let mut targets = Vec::new();
+        let data_root = Path::new(&self.config.data_root);
+        match verify_workspace_dirs(data_root, workspace, &ids) {
+            Ok(dirs) => targets.extend([dirs.files, dirs.tmp]),
+            // Already removed by an earlier attempt.
+            Err(PrepareError::Io(io::ErrorKind::NotFound)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let run = Path::new(&self.config.run_root).join(workspace.to_string());
+        for start_dir in start_dirs(&run)? {
+            let state = start_dir.join("state");
+            match fs::symlink_metadata(&state) {
+                Ok(found) if found.is_dir() && found.uid() == ids.root() => targets.push(state),
+                Ok(_) => return Err(OpError::Prepare(PrepareError::Unexpected)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        drop_host_root(&ids)?;
+
+        // From here on this process is the workspace's own container user 0
+        // and nothing more. Removing a tree doesn't follow links: a link is
+        // removed, not what it points at.
+        for target in targets {
+            for entry in fs::read_dir(&target)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    fs::remove_dir_all(entry.path())?;
+                } else {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Stops a start. "Stopped" is returned, and recorded, only when the
     /// kernel shows the start's cgroup empty or gone.
     pub fn stop(&self, workspace: WorkspaceId, start: StartId) -> Result<StopOutcome, OpError> {
@@ -679,6 +825,48 @@ impl Launcher {
             .and_then(|code| u8::try_from(code).ok())
             .unwrap_or(1))
     }
+}
+
+/// The argument that makes the executable empty the directories of a
+/// workspace that is being deleted. It is followed by the workspace.
+pub const CLEAN_HELPER_ARG: &str = "clean-helper";
+
+/// Runs the cleaning helper from the executable's `main`.
+pub fn clean_main(workspace: &str) -> u8 {
+    let Some(workspace) = WorkspaceId::from_hex(workspace) else {
+        return 1;
+    };
+    match Launcher::open().and_then(|launcher| launcher.clean(workspace)) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("launcher: cleaning: {error}");
+            1
+        }
+    }
+}
+
+/// The directories of a workspace's starts: the entries of its run
+/// directory, each of which must be named like a start. A run directory
+/// that doesn't exist has none.
+fn start_dirs(run: &Path) -> Result<Vec<PathBuf>, OpError> {
+    let entries = match fs::read_dir(run) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let named_like_a_start = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| StartId::from_hex(name).is_some());
+        if !named_like_a_start || !entry.file_type()?.is_dir() {
+            return Err(OpError::Prepare(PrepareError::Unexpected));
+        }
+        dirs.push(entry.path());
+    }
+    Ok(dirs)
 }
 
 /// The argument that makes the executable act as a supervisor. It is

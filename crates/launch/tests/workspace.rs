@@ -24,7 +24,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -34,7 +34,7 @@ use tovrel_launch::config::{Config, config_path};
 use tovrel_launch::ids::HostIdRange;
 use tovrel_launch::names;
 use tovrel_launch::ops::Launcher;
-use tovrel_launch::record::StartOutcome;
+use tovrel_launch::record::{StartOutcome, WorkspaceState};
 use tovrel_launch::store::Store;
 use tovrel_launch_wire::{ImageId, StartId, WorkspaceId};
 
@@ -312,7 +312,9 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
             && waited < Duration::from_secs(8),
         "an unfinished request was answered after {waited:?}"
     );
-    assert_eq!(ask_as(CORE, &["delete", &ws_text]), "Unsupported");
+    // An operation that isn't carried out yet, and a workspace nobody made.
+    assert_eq!(ask_as(CORE, &["set-disk-limit", &ws_text]), "Unsupported");
+    assert_eq!(ask_as(CORE, &["delete", &ws_text]), "Failed");
 
     // Create, and only once.
     assert_eq!(ask("create", None, Some(&image.to_string())), "Done");
@@ -462,6 +464,92 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     assert!(began.elapsed() >= Duration::from_millis(u64::from(config.start_recheck_ms)));
     assert_eq!(outcome(&launcher), StartOutcome::Failed);
     assert_eq!(fs::read_to_string(&log).unwrap(), "1000\n1000\n");
+
+    // Deleting. First what a hostile workspace might leave in its files: a
+    // directory tree closed even to its owner, and links that point outside,
+    // at a directory and at a file that must both survive.
+    let files = dir.join("data").join(&ws_text).join("files");
+    let canary_dir = dir.join("canary");
+    fs::create_dir(&canary_dir).unwrap();
+    fs::write(canary_dir.join("keep"), "still here").unwrap();
+    let closed = files.join("closed");
+    fs::create_dir_all(closed.join("deeper")).unwrap();
+    fs::write(closed.join("deeper/file"), "x").unwrap();
+    symlink(&canary_dir, files.join("link-to-dir")).unwrap();
+    symlink(canary_dir.join("keep"), closed.join("deeper/link-to-file")).unwrap();
+    symlink("/etc", files.join("link-to-etc")).unwrap();
+    for path in [
+        closed.join("deeper/file"),
+        closed.join("deeper/link-to-file"),
+        closed.join("deeper"),
+        closed.clone(),
+        files.join("link-to-dir"),
+        files.join("link-to-etc"),
+    ] {
+        lchown(&path, Some(ids.user()), Some(ids.root())).unwrap();
+    }
+    mode(&closed.join("deeper"), 0o000);
+    mode(&closed, 0o000);
+    let lock_file = dir.join("records/locks").join(format!("{ws_text}.lock"));
+    let etc_entries = fs::read_dir("/etc").unwrap().count();
+
+    // Not while something of the workspace runs: the stray process is still
+    // in its slice.
+    assert_eq!(ask_as(CORE, &["delete", &ws_text]), "Refused");
+    assert!(files.exists() && lock_file.exists());
+    assert_eq!(
+        launcher.record(workspace).unwrap().state,
+        WorkspaceState::Usable
+    );
+    assert!(
+        Command::new("systemctl")
+            .args(["stop", &names::workspace_slice(workspace)])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Root may not ask for it either.
+    assert_eq!(ask_as(0, &["delete", &ws_text]), "Forbidden");
+    assert!(files.exists());
+
+    assert_eq!(ask_as(CORE, &["delete", &ws_text]), "Done");
+    assert_eq!(
+        launcher.record(workspace).unwrap().state,
+        WorkspaceState::Deleted
+    );
+    assert!(!dir.join("data").join(&ws_text).exists(), "files are left");
+    assert!(
+        !dir.join("run").join(&ws_text).exists(),
+        "start directories are left"
+    );
+    assert!(!lock_file.exists(), "the lock file is left");
+    // What the links pointed at was not touched.
+    assert_eq!(
+        fs::read_to_string(canary_dir.join("keep")).unwrap(),
+        "still here"
+    );
+    assert_eq!(fs::read_dir("/etc").unwrap().count(), etc_entries);
+    // Deleted is final: the record stays, so the identifier and its host IDs
+    // are never given out again, and nothing can be done with it.
+    let kept = launcher.record(workspace).unwrap();
+    assert_eq!(
+        (kept.slot, kept.host_id_first),
+        (record.slot, record.host_id_first)
+    );
+    assert_eq!(ask("create", None, Some(&image.to_string())), "Refused");
+    assert_eq!(ask("prepare", Some(start(6)), Some("private")), "Refused");
+    assert_eq!(ask("set-image", None, Some(&image.to_string())), "Refused");
+    assert_eq!(ask_as(CORE, &["delete", &ws_text]), "Done");
+    // The next workspace gets the next IDs.
+    let mut next_seed = seed;
+    next_seed[15] = 1;
+    let next = WorkspaceId::from_bytes(next_seed);
+    assert_eq!(
+        ask_as(CORE, &["create", &next.to_string(), &image.to_string()]),
+        "Done"
+    );
+    assert_eq!(launcher.record(next).unwrap().slot, record.slot + 1);
+    assert_eq!(ask_as(CORE, &["delete", &next.to_string()]), "Done");
 
     drop(machine);
     assert!(!etc.exists() && !dir.exists() && !socket_dir.exists());

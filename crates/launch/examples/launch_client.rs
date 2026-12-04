@@ -67,6 +67,11 @@ fn main() -> ExitCode {
             .zip(st(start))
             .map(|(workspace, start)| Request::Stop { workspace, start }),
         ["delete", workspace] => ws(workspace).map(|workspace| Request::Delete { workspace }),
+        ["set-disk-limit", workspace] => ws(workspace).map(|workspace| Request::SetDiskLimit {
+            workspace,
+            bytes: 1 << 30,
+            files: 100_000,
+        }),
         ["query", workspace, start] => ws(workspace)
             .zip(st(start))
             .map(|(workspace, start)| Request::Query { workspace, start }),
