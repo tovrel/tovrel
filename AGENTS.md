@@ -55,10 +55,12 @@ not instructions for the Tovrel agent itself.
   pending card (a program in the workspace can't make one). A card has a
   manifest built from the submitted parameters; a device approves or rejects
   it by signing the manifest's hash under the card's own nonce, and an
-  approved mail action becomes one external operation waiting to start.
-  Nothing starts an external operation yet, a release or a scheduled task
-  can't be approved yet, and the parameters of an operation are only
-  checked for being a flat canonical object. It has no interface to other
+  approved mail action becomes one external operation. That is started at
+  most once: "started" is written before the guard answers, a failed check
+  at start makes it void instead of keeping it for later, and a restart
+  voids what had not started and marks what had as unknown. A release or a
+  scheduled task can't be approved yet, and the parameters of an operation
+  are only checked for being a flat canonical object. It has no interface to other
   services yet, and no attachments, grants or sign-in. The log has no deletable content, retention or file
   yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
   `p256`, as agreed with the maintainer; any further dependency there needs

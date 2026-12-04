@@ -29,8 +29,7 @@
 //! A card is decided once. The same approval submitted again finds the card
 //! closed. Rejecting works while paused; approving doesn't.
 //!
-//! Not here yet: starting an external operation and recording its result,
-//! approving a release or a scheduled task (those cards can only be
+//! Not here yet: approving a release or a scheduled task (those cards can only be
 //! rejected), a reason given with a rejection, grants offered on a card, a
 //! stopped task, and the manifest's layout per operation: `content` is the
 //! parameters as they are.
@@ -120,29 +119,6 @@ pub enum Decision {
     },
     /// Rejected.
     Rejected,
-}
-
-/// The state of an external operation. Starting and results don't exist
-/// yet, so there are only these two.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExternalState {
-    /// Approved and waiting to start.
-    Waiting,
-    /// It never started and never will.
-    Void,
-}
-
-/// An external operation the guard keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct External {
-    /// Its identifier.
-    pub id: ExternalId,
-    /// The action it carries out.
-    pub action: ActionId,
-    /// The card whose approval it rests on.
-    pub card: CardId,
-    /// Its state.
-    pub state: ExternalState,
 }
 
 struct Pending {
@@ -385,49 +361,24 @@ impl<E: Entropy> Guard<E> {
         tx.commit()?;
         Ok(decision)
     }
-
-    /// An external operation, or `None`.
-    pub fn external(&self, id: ExternalId) -> Result<Option<External>, Denied> {
-        let row: Option<(Vec<u8>, Vec<u8>, i64)> = self
-            .db
-            .conn
-            .query_row(
-                "SELECT action, card, state FROM externals WHERE id = ?1",
-                [id.as_bytes().as_slice()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((action, card, state)) = row else {
-            return Ok(None);
-        };
-        Ok(Some(External {
-            id,
-            action: ActionId::from_bytes(action::id16(action)?),
-            card: CardId::from_bytes(action::id16(card)?),
-            state: match state {
-                0 => ExternalState::Waiting,
-                5 => ExternalState::Void,
-                _ => return Err(Denied::Storage),
-            },
-        }))
-    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::action::Verdict;
     use crate::action::tests::{SEND, ST, WS, card_in, ready, submission};
     use crate::connection::tests::sign_and_act;
     use crate::db::tests::TempDir;
+    use crate::external::ExternalState;
     use crate::guard::tests::{Counter, at, reopen};
     use crate::key::tests::TestDevice;
     use crate::message::Action;
     use tovrel_manifest::decode;
 
     /// A private workspace with one pending card for sending a mail.
-    fn with_card(dir: &TempDir) -> (Guard<Counter>, TestDevice, ConnectionId, CardId) {
+    pub(crate) fn with_card(dir: &TempDir) -> (Guard<Counter>, TestDevice, ConnectionId, CardId) {
         let (mut guard, device, mail) = ready(dir, true);
         let send = submission(1, Some(mail), Operation::MailSend, SEND);
         let card = card_in(guard.submit_action(&send, at(4)).unwrap());
@@ -435,7 +386,7 @@ mod tests {
     }
 
     /// Signs the decision honestly and submits it.
-    fn decide(
+    pub(crate) fn decide(
         guard: &mut Guard<Counter>,
         device: &TestDevice,
         card: CardId,

@@ -287,6 +287,14 @@ pub(crate) fn live_state(conn: &Connection, id: WorkspaceId) -> Result<State, De
     Ok(live(conn, id)?.workspace.state)
 }
 
+/// The state of a workspace, or `None` if there is none or it is deleted.
+pub(crate) fn state_if_live(conn: &Connection, id: WorkspaceId) -> Result<Option<State>, Denied> {
+    Ok(match load(conn, id)? {
+        Some(row) if !row.workspace.deleted => Some(row.workspace.state),
+        Some(_) | None => None,
+    })
+}
+
 pub(crate) fn paused(conn: &Connection) -> Result<bool, Denied> {
     let count: i64 = conn.query_row(
         "SELECT count(*) FROM pauses WHERE lifted_at IS NULL",

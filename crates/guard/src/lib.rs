@@ -25,10 +25,10 @@
 //! - `action`: the table of operations, an action's fingerprint, the
 //!   verdict on a submitted action, and receipts for reads;
 //! - `card`: what a card shows (its manifest), and approving or rejecting
-//!   one with a device's signature.
+//!   one with a device's signature;
+//! - `external`: external operations, each started at most once.
 //!
-//! Not here yet: starting an external operation and its result, approving
-//! a release or a scheduled task, attachments, grants, sign-in, changing a connection or entering its secret, the rest of the activity log (content, retention, the file), the
+//! Not here yet: approving a release or a scheduled task, attachments, grants, sign-in, changing a connection or entering its secret, the rest of the activity log (content, retention, the file), the
 //! small separate store for pausing when the disk is full, and any interface
 //! to other services.
 
@@ -40,6 +40,7 @@ pub mod card;
 pub mod commit;
 pub mod connection;
 pub mod db;
+pub mod external;
 pub mod guard;
 pub mod ids;
 pub mod key;

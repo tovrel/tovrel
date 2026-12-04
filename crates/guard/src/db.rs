@@ -197,19 +197,29 @@ CREATE TABLE externals (
     action     BLOB NOT NULL REFERENCES actions (id),
     -- The card whose approval it rests on. One approval, one operation.
     card       BLOB NOT NULL UNIQUE REFERENCES cards (id),
-    -- 0 waiting to start, 5 void (never started). The states between are
-    -- for starting and results, which don't exist yet.
-    state      INTEGER NOT NULL CHECK (state IN (0, 5)),
+    -- 0 waiting to start, 1 started, 2 done, 3 failed (it did not happen),
+    -- 4 outcome unknown, 5 void (it never started).
+    state      INTEGER NOT NULL CHECK (state BETWEEN 0 AND 5),
     created_at INTEGER NOT NULL,
+    started_at INTEGER,
     closed_at  INTEGER,
-    CHECK ((state = 0) = (closed_at IS NULL))
+    CHECK ((state IN (0, 5)) = (started_at IS NULL)),
+    CHECK ((state IN (0, 1)) = (closed_at IS NULL))
 ) STRICT;
 
-CREATE TRIGGER void_external_stays_void
+-- At most once, kept by the database too: an operation starts only from
+-- waiting, and nothing brings one back to waiting or to started. The only
+-- step out of an end state is from unknown to done, when it is found
+-- to have happened.
+CREATE TRIGGER external_moves_only_forward
 BEFORE UPDATE OF state ON externals
-WHEN OLD.state <> 0
+WHEN NOT (
+    (OLD.state = 0 AND NEW.state IN (1, 5))
+    OR (OLD.state = 1 AND NEW.state IN (2, 3, 4))
+    OR (OLD.state = 4 AND NEW.state = 2)
+)
 BEGIN
-    SELECT RAISE(ABORT, 'an external operation that is over does not change');
+    SELECT RAISE(ABORT, 'an external operation does not move that way');
 END;
 
 -- The activity log. Records are only ever added. `record` is the canonical

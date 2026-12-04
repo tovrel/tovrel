@@ -212,6 +212,19 @@ pub enum Entry {
         /// The decision of the device that rejected.
         signed: Signed,
     },
+    /// An external operation was allowed to start. This is on disk before
+    /// the answer is given.
+    ExternalStarted {
+        /// The external operation.
+        external: ExternalId,
+    },
+    /// An external operation reached an end state.
+    ExternalEnded {
+        /// The external operation.
+        external: ExternalId,
+        /// The state's fixed name.
+        outcome: &'static str,
+    },
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -349,6 +362,15 @@ fn record_bytes(seq: u64, prev: &[u8; 32], at: i64, entry: &Entry) -> Option<Vec
         Entry::CardRejected { card, signed } => {
             put("card", Value::Str(card.to_string()))?;
             ("card-rejected", Some(signed))
+        }
+        Entry::ExternalStarted { external } => {
+            put("external", Value::Str(external.to_string()))?;
+            ("external-started", None)
+        }
+        Entry::ExternalEnded { external, outcome } => {
+            put("external", Value::Str(external.to_string()))?;
+            put("outcome", Value::Str((*outcome).to_owned()))?;
+            ("external-ended", None)
         }
     };
     put("kind", Value::Str(kind.to_owned()))?;

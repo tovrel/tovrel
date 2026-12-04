@@ -134,6 +134,11 @@ pub enum Denied {
     CardClosed,
     /// Approving this kind of card isn't built yet. It can be rejected.
     CannotApproveYet,
+    /// No external operation has this identifier.
+    UnknownExternal,
+    /// The external operation is not in the state this needs. One that was
+    /// started is never started again.
+    WrongExternalState,
     /// The receipt was never issued, was used, has expired, was voided by a
     /// restart, or is for another read.
     BadReceipt,
@@ -183,6 +188,8 @@ impl core::fmt::Display for Denied {
             Self::UnknownCard => "unknown card",
             Self::CardClosed => "card is no longer pending",
             Self::CannotApproveYet => "this kind of card can't be approved yet",
+            Self::UnknownExternal => "unknown external operation",
+            Self::WrongExternalState => "external operation is not in the required state",
             Self::BadReceipt => "receipt is not valid for this read",
             Self::NotCleared => "done, but deleted content is not yet cleared",
             Self::NoEntropy => "no random bytes",
@@ -251,7 +258,7 @@ pub struct Guard<E: Entropy> {
 
 impl<E: Entropy> Guard<E> {
     /// Starts on an existing database.
-    pub fn open(db: Db, entropy: E, settings: Settings) -> Result<Self, DbError> {
+    pub fn open(db: Db, entropy: E, settings: Settings, now: Now) -> Result<Self, DbError> {
         let instance = db.instance()?;
         let mut guard = Self {
             db,
@@ -266,6 +273,8 @@ impl<E: Entropy> Guard<E> {
         };
         // A restart leaves every unfinished switch unfinished.
         guard.discard_confirmations().map_err(|_| DbError::Sqlite)?;
+        // And nothing that was approved before the restart starts after it.
+        guard.settle_externals(now).map_err(|_| DbError::Sqlite)?;
         Ok(guard)
     }
 
@@ -788,7 +797,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn reopen(dir: &TempDir) -> Guard<Counter> {
-        Guard::open(Db::open(&dir.db()).unwrap(), Counter::new(), settings()).unwrap()
+        Guard::open(
+            Db::open(&dir.db()).unwrap(),
+            Counter::new(),
+            settings(),
+            at(0),
+        )
+        .unwrap()
     }
 
     /// A guard with one enrolled device.
@@ -1185,7 +1200,7 @@ pub(crate) mod tests {
         // No pairing link.
         let dir = TempDir::new();
         Db::create(&dir.db(), InstanceId::from_bytes([1; 16])).unwrap();
-        let mut dry = Guard::open(Db::open(&dir.db()).unwrap(), Broken, settings()).unwrap();
+        let mut dry = Guard::open(Db::open(&dir.db()).unwrap(), Broken, settings(), at(0)).unwrap();
         assert_eq!(dry.start_pairing(at(0)), Err(Denied::NoEntropy));
         drop(dry);
 
