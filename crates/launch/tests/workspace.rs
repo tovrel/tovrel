@@ -1,12 +1,18 @@
-//! Starts a real workspace: systemd runs the launcher's supervisor, which
-//! gives up root and starts gVisor; a program runs in the container and
-//! writes a file; the workspace is stopped and started again.
+//! Starts a real workspace through the launcher's front door.
 //!
-//! Ignored by default. It needs root, systemd, a static busybox at
-//! `/usr/bin/busybox`, and an unpacked gVisor release whose directory is
-//! given in `TOVREL_TEST_GVISOR`. It writes the launcher's configuration file
-//! in `/etc` (and refuses to run if one is already there), so run it only on
-//! a throwaway machine:
+//! A client running as the core's account sends requests to the launcher's
+//! socket. systemd starts one launcher process per connection; for a start
+//! it runs the launcher's supervisor, which gives up root and starts gVisor.
+//! A program runs in the container and writes a file; the workspace is
+//! stopped and started again. Requests that must be turned away are sent
+//! too.
+//!
+//! Ignored by default. It needs root, systemd, `setpriv`, a static busybox
+//! at `/usr/bin/busybox`, and an unpacked gVisor release whose directory is
+//! given in `TOVREL_TEST_GVISOR`. For its duration it writes the launcher's
+//! configuration under `/etc`, two unit files under `/run/systemd/system`
+//! and the socket under `/run`; it refuses to run if any of them is already
+//! there. Run it only on a throwaway machine:
 //!
 //! ```text
 //! TOVREL_TEST_GVISOR=/path/to/gvisor cargo test -p tovrel-launch --test workspace -- --ignored
@@ -23,37 +29,63 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use tovrel_launch::cgroup::StopOutcome;
+use tovrel_brand::PRODUCT_ID;
 use tovrel_launch::config::{Config, config_path};
 use tovrel_launch::ids::HostIdRange;
 use tovrel_launch::names;
-use tovrel_launch::ops::{Launcher, OpError};
+use tovrel_launch::ops::Launcher;
 use tovrel_launch::record::StartOutcome;
 use tovrel_launch::store::Store;
 use tovrel_launch_wire::{ImageId, StartId, WorkspaceId};
 
 const FIRST_ID: u32 = 210_000;
+/// Stand-ins for the two service accounts. systemd only hands a socket to
+/// a group that exists, so these are accounts every Linux system has
+/// (`daemon` and `bin`) rather than made-up numbers; the test creates no
+/// account.
+const CORE: u32 = 1;
+const NETWORK_PROXY: u32 = 2;
+const UNIT_DIR: &str = "/run/systemd/system";
+
+fn socket_unit() -> String {
+    format!("{PRODUCT_ID}-launch.socket")
+}
+
+fn service_unit() -> String {
+    format!("{PRODUCT_ID}-launch@.service")
+}
 
 /// Everything the test creates, removed again when it ends, also on failure.
 struct Machine {
     dir: PathBuf,
     etc: PathBuf,
+    socket_dir: PathBuf,
     workspace: WorkspaceId,
 }
 
 impl Drop for Machine {
     fn drop(&mut self) {
+        let systemctl = |args: &[&str]| {
+            let _ = Command::new("systemctl")
+                .args(args)
+                .stderr(std::process::Stdio::null())
+                .status();
+        };
+        systemctl(&["stop", &socket_unit()]);
+        systemctl(&["reset-failed", &socket_unit()]);
+        systemctl(&["stop", &format!("{PRODUCT_ID}-launch@*.service")]);
         // The workspace's slice with everything in it, then the two parent
         // slices that systemd created for it (they are empty by then).
-        for slice in [
-            names::workspace_slice(self.workspace),
-            names::workspaces_slice(),
-            names::product_slice(),
-        ] {
-            let _ = Command::new("systemctl").args(["stop", &slice]).status();
+        systemctl(&["stop", &names::workspace_slice(self.workspace)]);
+        systemctl(&["stop", &names::workspaces_slice()]);
+        systemctl(&["stop", &names::product_slice()]);
+        for unit in [socket_unit(), service_unit()] {
+            let _ = fs::remove_file(Path::new(UNIT_DIR).join(unit));
         }
+        systemctl(&["daemon-reload"]);
         let _ = fs::remove_dir_all(&self.dir);
         let _ = fs::remove_dir_all(&self.etc);
+        let _ = fs::remove_dir_all(&self.socket_dir);
     }
 }
 
@@ -69,13 +101,6 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-fn refused(result: Result<impl std::fmt::Debug, OpError>) -> &'static str {
-    match result {
-        Err(OpError::Refused(why)) => why,
-        other => panic!("expected a refusal, got {other:?}"),
-    }
-}
-
 #[test]
 #[ignore = "needs root, systemd and gVisor on a throwaway Linux machine"]
 fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
@@ -87,11 +112,20 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     let gvisor = std::env::var("TOVREL_TEST_GVISOR")
         .expect("set TOVREL_TEST_GVISOR to an unpacked gVisor release");
     let etc = Path::new(&config_path()).parent().unwrap().to_path_buf();
-    assert!(
-        !etc.exists(),
-        "{} exists; this test only runs where the product isn't installed",
-        etc.display()
-    );
+    let socket = PathBuf::from(names::launcher_socket());
+    let socket_dir = socket.parent().unwrap().to_path_buf();
+    for taken in [
+        etc.clone(),
+        socket_dir.clone(),
+        Path::new(UNIT_DIR).join(socket_unit()),
+        Path::new(UNIT_DIR).join(service_unit()),
+    ] {
+        assert!(
+            !taken.exists(),
+            "{} exists; this test only runs where the product isn't installed",
+            taken.display()
+        );
+    }
 
     let pid = std::process::id();
     let dir = PathBuf::from(format!("/var/tmp/le{pid}"));
@@ -104,6 +138,7 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     let machine = Machine {
         dir: dir.clone(),
         etc: etc.clone(),
+        socket_dir: socket_dir.clone(),
         workspace,
     };
 
@@ -146,24 +181,33 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     .unwrap();
     mode(&dir.join("runner/busybox"), 0o755);
     mode(&dir.join("runner/init"), 0o755);
+    let built = Path::new(env!("CARGO_BIN_EXE_tovrel-launch"));
     let launcher_exe = dir.join("bin/launch");
-    fs::copy(env!("CARGO_BIN_EXE_tovrel-launch"), &launcher_exe).unwrap();
+    let client = dir.join("bin/client");
+    fs::copy(built, &launcher_exe).unwrap();
+    fs::copy(
+        built.parent().unwrap().join("examples/launch_client"),
+        &client,
+    )
+    .expect("the launch_client example is built together with the tests");
     mode(&launcher_exe, 0o755);
+    mode(&client, 0o755);
 
     let text = |p: PathBuf| p.to_str().unwrap().to_owned();
     let config = Config {
         range: HostIdRange::new(FIRST_ID, 300).unwrap(),
         project_id_first: 5_000,
-        core_uid: 65_501,
-        network_proxy_uid: 65_502,
+        core_uid: CORE,
+        network_proxy_uid: NETWORK_PROXY,
         record_dir: text(dir.join("records")),
         run_root: text(dir.join("run")),
         data_root: text(dir.join("data")),
         image_root: text(dir.join("images")),
         runner_dir: text(dir.join("runner")),
         gvisor_dir: gvisor,
-        launcher: text(launcher_exe),
+        launcher: text(launcher_exe.clone()),
         // Test values, not product numbers.
+        request_timeout_ms: 1_000,
         start_recheck_ms: 1_000,
         start_check_ms: 10_000,
         stop_wait_ms: 10_000,
@@ -174,33 +218,107 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     Store::initialize_empty(&dir.join("records")).unwrap();
     fs::create_dir(dir.join("records/locks")).unwrap();
 
+    // The socket: systemd listens, only the core's group may connect, and
+    // every connection gets its own launcher process with the connection as
+    // its standard input. A request that is turned away ends its process
+    // with a failure, and systemd would keep every such unit around for
+    // good; `CollectMode` makes it drop them.
+    fs::write(
+        Path::new(UNIT_DIR).join(socket_unit()),
+        format!(
+            "[Socket]\nListenStream={}\nAccept=yes\nSocketUser=root\nSocketGroup={CORE}\nSocketMode=0660\n",
+            socket.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        Path::new(UNIT_DIR).join(service_unit()),
+        format!(
+            "[Unit]\nCollectMode=inactive-or-failed\n[Service]\nExecStart={} serve\nStandardInput=socket\nStandardOutput=journal\nStandardError=journal\n",
+            launcher_exe.display()
+        ),
+    )
+    .unwrap();
+    for args in [vec!["daemon-reload"], vec!["start", &socket_unit()]] {
+        assert!(
+            Command::new("systemctl")
+                .args(&args)
+                .status()
+                .unwrap()
+                .success(),
+            "{args:?}"
+        );
+    }
+
+    // One request, sent by a process running as the given account.
+    let ask_as = |uid: u32, args: &[&str]| -> String {
+        let mut command = Command::new("setpriv");
+        let id = uid.to_string();
+        command
+            .args(["--reuid", &id, "--regid", &id, "--clear-groups", "--"])
+            .arg(&client)
+            .args(args);
+        let output = command.output().expect("setpriv is needed for this test");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let ws_text = workspace.to_string();
+    let ask = |verb: &str, s: Option<StartId>, extra: Option<&str>| -> String {
+        let start_text = s.map(|s| s.to_string());
+        let mut args = vec![verb, ws_text.as_str()];
+        args.extend(start_text.as_deref());
+        args.extend(extra);
+        ask_as(CORE, &args)
+    };
+
     let launcher = Launcher::open().unwrap();
     let outcome = |l: &Launcher| l.record(workspace).unwrap().last_start.unwrap().outcome;
-    let log = dir
-        .join("data")
-        .join(workspace.to_string())
-        .join("files/log");
+    let log = dir.join("data").join(&ws_text).join("files/log");
     let slice = Path::new("/sys/fs/cgroup")
         .join(names::product_slice())
         .join(names::workspaces_slice())
         .join(names::workspace_slice(workspace));
     let unit_cgroup = |s: StartId| slice.join(names::start_unit(workspace, s));
+    let start_dir = |s: StartId| dir.join("run").join(&ws_text).join(s.to_string());
 
-    // Create, and only once.
-    let record = launcher.create(workspace, image).unwrap();
-    let ids = config.range.slot(record.slot).unwrap();
-    assert!(launcher.create(workspace, image).is_err());
-
-    // Nothing starts that wasn't prepared.
+    // Who may ask. Root is not the core: the check is on the account, not on
+    // being able to open the socket. Another service can't even connect.
     assert_eq!(
-        refused(launcher.start(workspace, start(1))),
-        "not the workspace's current start"
+        ask_as(0, &["create", &ws_text, &image.to_string()]),
+        "Forbidden"
+    );
+    assert!(
+        launcher.record(workspace).is_err(),
+        "a forbidden request was carried out"
+    );
+    assert_eq!(
+        ask_as(NETWORK_PROXY, &["create", &ws_text, &image.to_string()]),
+        "error: permission denied"
     );
 
+    // What isn't a request.
+    assert_eq!(ask_as(CORE, &["zeros"]), "Malformed");
+    let began = Instant::now();
+    assert_eq!(ask_as(CORE, &["partial"]), "Malformed");
+    let waited = began.elapsed();
+    assert!(
+        waited >= Duration::from_millis(u64::from(config.request_timeout_ms))
+            && waited < Duration::from_secs(8),
+        "an unfinished request was answered after {waited:?}"
+    );
+    assert_eq!(ask_as(CORE, &["delete", &ws_text]), "Unsupported");
+
+    // Create, and only once.
+    assert_eq!(ask("create", None, Some(&image.to_string())), "Done");
+    let record = launcher.record(workspace).unwrap();
+    let ids = config.range.slot(record.slot).unwrap();
+    assert_eq!(ask("create", None, Some(&image.to_string())), "Refused");
+
+    // Nothing starts that wasn't prepared.
+    assert_eq!(ask("start", Some(start(1)), None), "Refused");
+
     // First start, open workspace.
-    launcher.prepare(workspace, start(1), true).unwrap();
-    let checked = launcher.start(workspace, start(1)).unwrap();
-    assert!(checked >= 3, "only {checked} processes were checked");
+    assert_eq!(ask("prepare", Some(start(1)), Some("open")), "Done");
+    assert_eq!(ask("start", Some(start(1)), None), "Done");
     assert_eq!(outcome(&launcher), StartOutcome::Started);
     // The program in the container ran as container user 1000 and its file
     // belongs, on the host, to the workspace's second ID.
@@ -209,11 +327,10 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     });
     let owner = fs::metadata(&log).unwrap();
     assert_eq!((owner.uid(), owner.gid()), (ids.user(), ids.root()));
-    // No process of the start is host root.
-    for pid in fs::read_to_string(unit_cgroup(start(1)).join("cgroup.procs"))
-        .unwrap()
-        .lines()
-    {
+    // No process of the start is host root, and there are several.
+    let pids = fs::read_to_string(unit_cgroup(start(1)).join("cgroup.procs")).unwrap();
+    assert!(pids.lines().count() >= 3, "{pids}");
+    for pid in pids.lines() {
         if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
             let uid_line = status
                 .lines()
@@ -231,57 +348,46 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     }
 
     // While it runs: no second start, and not the same one again.
-    assert_eq!(
-        refused(launcher.prepare(workspace, start(2), true)),
-        "the previous start has not been stopped"
-    );
-    assert_eq!(
-        refused(launcher.start(workspace, start(1))),
-        "start is not in the prepared state"
-    );
+    assert_eq!(ask("prepare", Some(start(2)), Some("open")), "Refused");
+    assert_eq!(ask("start", Some(start(1)), None), "Refused");
     // A second supervisor started behind the launcher's back refuses, and
-    // the container that runs is still the only one.
+    // the container that runs is still there.
     let behind = Command::new("systemd-run")
         .args(["--quiet", "--collect", "--wait"])
         .arg(format!("--slice={}", names::workspace_slice(workspace)))
         .arg(&config.launcher)
-        .args(["supervise", &workspace.to_string(), &start(1).to_string()])
+        .args(["supervise", &ws_text, &start(1).to_string()])
         .status()
         .unwrap();
     assert!(!behind.success());
     assert!(unit_cgroup(start(1)).join("cgroup.procs").exists());
 
-    // Stop: recorded only once the kernel shows the cgroup empty.
-    assert_eq!(launcher.stop(workspace, start(1)), Ok(StopOutcome::Stopped));
+    // Stop: answered and recorded only once the kernel shows the cgroup
+    // empty.
+    assert_eq!(ask("stop", Some(start(1)), None), "Done");
     assert_eq!(outcome(&launcher), StartOutcome::Stopped);
     let left = fs::read_to_string(unit_cgroup(start(1)).join("cgroup.procs")).unwrap_or_default();
     assert_eq!(left, "", "processes are left after a confirmed stop");
-    assert_eq!(
-        refused(launcher.start(workspace, start(1))),
-        "start is not in the prepared state"
-    );
+    assert_eq!(ask("start", Some(start(1)), None), "Refused");
 
     // A new start, private this time. The files are still there.
-    let dirs = launcher.prepare(workspace, start(3), false).unwrap();
-    assert!(dirs.net.is_none() && !dirs.start.join("net").exists());
-    launcher.start(workspace, start(3)).unwrap();
+    assert_eq!(ask("prepare", Some(start(3)), Some("private")), "Done");
+    assert!(start_dir(start(3)).join("host").exists() && !start_dir(start(3)).join("net").exists());
+    assert_eq!(ask("start", Some(start(3)), None), "Done");
     wait_for("the second mark", || {
         fs::read_to_string(&log).unwrap() == "1000\n1000\n"
     });
-    assert_eq!(launcher.stop(workspace, start(3)), Ok(StopOutcome::Stopped));
+    assert_eq!(ask("stop", Some(start(3)), None), "Done");
 
     // Settings changed after they were written: the supervisor refuses, and
     // the start is recorded as failed with nothing left running.
-    let dirs = launcher.prepare(workspace, start(4), false).unwrap();
-    let settings = dirs.bundle.join("config.json");
+    assert_eq!(ask("prepare", Some(start(4)), Some("private")), "Done");
+    let settings = start_dir(start(4)).join("bundle/config.json");
     let changed = fs::read_to_string(&settings)
         .unwrap()
         .replace("\"readonly\":true", "\"readonly\":false");
     fs::write(&settings, changed).unwrap();
-    assert_eq!(
-        refused(launcher.start(workspace, start(4))),
-        "the supervisor ended before the container came up"
-    );
+    assert_eq!(ask("start", Some(start(4)), None), "Refused");
     assert_eq!(outcome(&launcher), StartOutcome::Failed);
     assert_eq!(fs::read_to_string(&log).unwrap(), "1000\n1000\n");
 
@@ -293,13 +399,13 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
         .args(["sleep", "600"])
         .status()
         .unwrap();
-    launcher.prepare(workspace, start(5), false).unwrap();
+    assert_eq!(ask("prepare", Some(start(5)), Some("private")), "Done");
     let began = Instant::now();
-    assert!(launcher.start(workspace, start(5)).is_err());
+    assert_eq!(ask("start", Some(start(5)), None), "Refused");
     assert!(began.elapsed() >= Duration::from_millis(u64::from(config.start_recheck_ms)));
     assert_eq!(outcome(&launcher), StartOutcome::Failed);
     assert_eq!(fs::read_to_string(&log).unwrap(), "1000\n1000\n");
 
     drop(machine);
-    assert!(!etc.exists() && !dir.exists());
+    assert!(!etc.exists() && !dir.exists() && !socket_dir.exists());
 }

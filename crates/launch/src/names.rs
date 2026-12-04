@@ -29,6 +29,12 @@ pub fn start_unit(workspace: WorkspaceId, start: StartId) -> String {
     format!("{PRODUCT_ID}-ws-{workspace}-{start}.service")
 }
 
+/// Where the launcher listens for requests. systemd holds the socket and
+/// starts one launcher process per connection.
+pub fn launcher_socket() -> String {
+    format!("/run/{PRODUCT_ID}/launch.sock")
+}
+
 /// Where a workspace finds the host socket.
 pub fn container_host_socket() -> String {
     format!("/run/{PRODUCT_ID}/host/s")

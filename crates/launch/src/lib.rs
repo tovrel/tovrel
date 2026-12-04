@@ -3,9 +3,8 @@
 //! The launcher is a separate root executable that accepts only the fixed
 //! requests in `tovrel-launch-wire`. Its operations (create, prepare, start,
 //! stop) and the supervisor that systemd runs for each start are in `ops`,
-//! built from the other modules. What is still missing is the front door:
-//! nothing reads a request from a socket yet, so [`answer`] refuses
-//! everything.
+//! built from the other modules. `serve` is the front door: systemd starts
+//! one launcher process per connection, and it answers one request.
 //!
 //! The modules fall into three groups. The grouping matters for who may call
 //! what, and when:
@@ -21,7 +20,7 @@
 //!   host: it can't write records or directories any more, and must only
 //!   start `runsc`, drop its remaining capabilities and wait.
 //! - **Joining them.** `ops`: the order of the steps lives there and nowhere
-//!   else.
+//!   else. `serve` reads a request, checks who sent it, and calls `ops`.
 
 pub mod cgroup;
 pub mod config;
@@ -37,41 +36,7 @@ pub mod prepare;
 pub mod privdrop;
 pub mod procs;
 pub mod record;
+#[cfg(target_os = "linux")]
+pub mod serve;
 pub mod spec;
 pub mod store;
-
-use tovrel_launch_wire::{Response, decode};
-
-/// Answers one request frame.
-///
-/// Nothing is carried out yet, so every well-formed request is refused. The
-/// refusal is the safe default while the operations are being built.
-pub fn answer(frame: &[u8]) -> Response {
-    match decode(frame) {
-        Ok(_) => Response::Unsupported,
-        Err(_) => Response::Malformed,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tovrel_launch_wire::{Request, WorkspaceId};
-
-    #[test]
-    fn nothing_is_carried_out_yet() {
-        let frame = Request::Delete {
-            workspace: WorkspaceId::from_bytes([7; 16]),
-        }
-        .encode();
-        assert_eq!(answer(&frame), Response::Unsupported);
-        assert_eq!(answer(&Request::List.encode()), Response::Unsupported);
-    }
-
-    #[test]
-    fn malformed_input_is_reported_as_such() {
-        assert_eq!(answer(&[]), Response::Malformed);
-        assert_eq!(answer(&[0; 56]), Response::Malformed);
-        assert_eq!(answer(&[0xff; 4096]), Response::Malformed);
-    }
-}

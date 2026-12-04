@@ -439,11 +439,26 @@ pub enum Response {
     Malformed,
     /// The launcher doesn't carry out this operation.
     Unsupported,
+    /// The caller is not the account that may ask.
+    Forbidden,
+    /// The request doesn't fit the state of the workspace, or a check
+    /// refused it. Nothing was left running because of it.
+    Refused,
+    /// The operation was tried and failed. Nothing may be assumed about how
+    /// far it got; ask again with a stop if a start is in doubt.
+    Failed,
+    /// A stop was sent, but the kernel still showed processes when the wait
+    /// ended. The workspace must be treated as possibly running.
+    Unconfirmed,
 }
 
 const CODE_DONE: u8 = 0;
 const CODE_MALFORMED: u8 = 1;
 const CODE_UNSUPPORTED: u8 = 2;
+const CODE_FORBIDDEN: u8 = 3;
+const CODE_REFUSED: u8 = 4;
+const CODE_FAILED: u8 = 5;
+const CODE_UNCONFIRMED: u8 = 6;
 
 impl Response {
     /// The one valid encoding of this reply.
@@ -452,6 +467,10 @@ impl Response {
             Self::Done => CODE_DONE,
             Self::Malformed => CODE_MALFORMED,
             Self::Unsupported => CODE_UNSUPPORTED,
+            Self::Forbidden => CODE_FORBIDDEN,
+            Self::Refused => CODE_REFUSED,
+            Self::Failed => CODE_FAILED,
+            Self::Unconfirmed => CODE_UNCONFIRMED,
         };
         fill(RESPONSE_MAGIC.into_iter().chain([code]))
     }
@@ -464,10 +483,38 @@ impl Response {
             [b'L', b'R', b'S', b'1', CODE_DONE, 0, 0, 0] => Self::Done,
             [b'L', b'R', b'S', b'1', CODE_MALFORMED, 0, 0, 0] => Self::Malformed,
             [b'L', b'R', b'S', b'1', CODE_UNSUPPORTED, 0, 0, 0] => Self::Unsupported,
+            [b'L', b'R', b'S', b'1', CODE_FORBIDDEN, 0, 0, 0] => Self::Forbidden,
+            [b'L', b'R', b'S', b'1', CODE_REFUSED, 0, 0, 0] => Self::Refused,
+            [b'L', b'R', b'S', b'1', CODE_FAILED, 0, 0, 0] => Self::Failed,
+            [b'L', b'R', b'S', b'1', CODE_UNCONFIRMED, 0, 0, 0] => Self::Unconfirmed,
             _ => return None,
         };
         Some(response)
     }
+}
+
+/// Sends one request to the launcher's socket and reads its reply.
+///
+/// One connection carries one request. `timeout` bounds each read and write;
+/// a start waits for the container to come up and be checked, so give it
+/// more than the launcher's own wait. A reply that can't be read is an
+/// error, never a success.
+#[cfg(unix)]
+pub fn send(
+    socket: &std::path::Path,
+    request: &Request,
+    timeout: core::time::Duration,
+) -> std::io::Result<Response> {
+    use std::io::{Read, Write};
+
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(&request.encode())?;
+    let mut reply = [0u8; RESPONSE_LEN];
+    stream.read_exact(&mut reply)?;
+    Response::decode(&reply)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "unreadable reply"))
 }
 
 #[cfg(test)]
@@ -765,9 +812,24 @@ mod tests {
 
     #[test]
     fn responses_round_trip_and_reject_everything_else() {
-        let all = [Response::Done, Response::Malformed, Response::Unsupported];
-        for response in all {
+        let all = [
+            Response::Done,
+            Response::Malformed,
+            Response::Unsupported,
+            Response::Forbidden,
+            Response::Refused,
+            Response::Failed,
+            Response::Unconfirmed,
+        ];
+        for (index, response) in all.into_iter().enumerate() {
             assert_eq!(Response::decode(&response.encode()), Some(response));
+            // Every reply has its own code; only the first one means success.
+            assert_eq!(response.encode()[4], index as u8);
+        }
+        for code in all.len() as u8..=u8::MAX {
+            let mut frame = Response::Done.encode();
+            frame[4] = code;
+            assert_eq!(Response::decode(&frame), None);
         }
         assert_eq!(Response::Done.encode(), *b"LRS1\0\0\0\0");
 

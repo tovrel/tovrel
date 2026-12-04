@@ -1,17 +1,18 @@
 //! The root workspace launcher.
 //!
-//! It does not read requests yet: that needs a peer check and a timeout on
-//! the socket, and neither exists so far. Run without the arguments below, it
-//! says so and fails.
+//! It has three modes, chosen by its arguments. None of them takes a path,
+//! a command or an account from the command line:
 //!
-//! It has two internal modes, both started by the launcher's own code and
-//! never from a request:
-//!
+//! - `serve`: what systemd runs for each connection to the launcher's
+//!   socket, with the connection as standard input. It answers one request
+//!   and exits.
 //! - `supervise <workspace> <start>`: what systemd runs for one start of a
 //!   workspace. Everything else it needs comes from root's configuration and
 //!   the launcher's records.
 //! - `map-helper`: the short-lived helper of a supervisor that is giving up
-//!   host root. It takes no other argument.
+//!   host root.
+//!
+//! Run any other way, it does nothing and fails.
 
 use std::process::ExitCode;
 
@@ -20,6 +21,7 @@ fn main() -> ExitCode {
     {
         use tovrel_launch::ops::{SUPERVISE_ARG, supervise_main};
         use tovrel_launch::privdrop::{MAP_HELPER_ARG, map_helper};
+        use tovrel_launch::serve::{SERVE_ARG, serve_main};
 
         let args: Vec<String> = std::env::args().skip(1).collect();
         match args
@@ -28,6 +30,7 @@ fn main() -> ExitCode {
             .collect::<Vec<_>>()
             .as_slice()
         {
+            [mode] if *mode == SERVE_ARG => return ExitCode::from(serve_main()),
             [mode] if *mode == MAP_HELPER_ARG => {
                 return match map_helper() {
                     Ok(()) => ExitCode::SUCCESS,
@@ -41,7 +44,7 @@ fn main() -> ExitCode {
         }
     }
     eprintln!(
-        "{} workspace launcher: not implemented yet",
+        "{} workspace launcher: started by systemd only",
         tovrel_brand::PRODUCT_NAME
     );
     ExitCode::FAILURE

@@ -20,9 +20,10 @@ tovrel-launch-wire = { path = "../launch-wire" }
 #   also the open flags for taking a directory handle without following a link;
 # - rustix: removing a capability from the bounding set, which nix lacks.
 #   (rustix's own `unshare` is unsafe, which is why it isn't used alone.)
+#   Also reading who is at the other end of the request socket.
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["user", "sched", "mount", "process", "fs"] }
-rustix = { version = "1.1", default-features = false, features = ["std", "thread"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "thread", "net"] }
 
 # A test with its own `main`: giving up root needs a single-threaded process,
 # and the standard test harness isn't one.

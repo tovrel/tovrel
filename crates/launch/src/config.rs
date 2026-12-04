@@ -8,7 +8,7 @@
 //! and must give the same bytes, so a stray space or an unknown line is an
 //! error and not something to guess about.
 //!
-//! The two waits are here because they have no measured value yet. Whoever
+//! The waits are here because they have no measured value yet. Whoever
 //! writes the file must take them from a test on the machine's kind, and a
 //! test configuration must say that its values are test values.
 
@@ -60,6 +60,10 @@ pub struct Config {
     pub gvisor_dir: String,
     /// The launcher executable itself, as systemd is to start it.
     pub launcher: String,
+    /// How long the launcher waits for a request to arrive in full, and for
+    /// its reply to be taken, before it gives up on the connection, in
+    /// milliseconds.
+    pub request_timeout_ms: u32,
     /// How long a supervisor that holds the lock keeps looking for other
     /// processes in the workspace's slice to go away before it refuses, in
     /// milliseconds.
@@ -133,6 +137,7 @@ impl Config {
              runner_dir={}\n\
              gvisor_dir={}\n\
              launcher={}\n\
+             request_timeout_ms={}\n\
              start_recheck_ms={}\n\
              start_check_ms={}\n\
              stop_wait_ms={}\n",
@@ -148,6 +153,7 @@ impl Config {
             self.runner_dir,
             self.gvisor_dir,
             self.launcher,
+            self.request_timeout_ms,
             self.start_recheck_ms,
             self.start_check_ms,
             self.stop_wait_ms,
@@ -195,6 +201,7 @@ impl Config {
             runner_dir: path(field("runner_dir")?)?,
             gvisor_dir: path(field("gvisor_dir")?)?,
             launcher: path(field("launcher")?)?,
+            request_timeout_ms: number(field("request_timeout_ms")?)?,
             start_recheck_ms: number(field("start_recheck_ms")?)?,
             start_check_ms: number(field("start_check_ms")?)?,
             stop_wait_ms: number(field("stop_wait_ms")?)?,
@@ -264,6 +271,7 @@ mod tests {
             runner_dir: "/opt/x/runner".to_owned(),
             gvisor_dir: "/opt/x/gvisor".to_owned(),
             launcher: "/opt/x/bin/launch".to_owned(),
+            request_timeout_ms: 3_000,
             start_recheck_ms: 2_000,
             start_check_ms: 5_000,
             stop_wait_ms: 10_000,
