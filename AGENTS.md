@@ -33,6 +33,20 @@ not instructions for the Tovrel agent itself.
   two you ran when you report on it.
 - The launcher depends on `nix` and `rustix`, on Linux only, as agreed with
   the maintainer. Any further dependency there still needs agreement first.
+- The guard (`crates/guard`) has begun: device keys and signature checks,
+  the bytes a device signs, single-use nonces, its SQLite database, the
+  device roster, pairing the first device through a link from the host
+  terminal (proof and receipt by HMAC, the secret never sent), adding a
+  device with an existing device's signature over a salted commitment to
+  its name, revoking a device, and pausing (no signature) and resuming (signed, bound to the
+  number of the pause). Each of these decisions is written to the activity
+  log, a chain of records, in the same transaction. It has no interface to
+  other services yet, and no workspaces, actions, verdicts, approval cards,
+  grants or sign-in. The log has no deletable content, retention or
+  file yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
+  `p256`, as agreed with the maintainer; any further dependency there needs
+  agreement first. It gets random bytes through a trait, so its tests are
+  repeatable; don't add a random-number crate for that.
 - `tests/data/` holds test data shared between languages. Don't edit a
   generated file there by hand.
 - The layout in [ARCHITECTURE.md](ARCHITECTURE.md#planned-repository-layout) is

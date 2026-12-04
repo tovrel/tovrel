@@ -1,0 +1,137 @@
+//! Identifiers the guard hands out or derives.
+
+use core::fmt;
+
+use sha2::{Digest, Sha256};
+
+fn write_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    for byte in bytes {
+        write!(f, "{byte:02x}")?;
+    }
+    Ok(())
+}
+
+/// Parses exactly `2 * N` lowercase hexadecimal digits.
+pub(crate) fn parse_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    if pairs.len() != N {
+        return None;
+    }
+    let nibble = |digit: u8| match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; N];
+    for (slot, [high, low]) in out.iter_mut().zip(pairs) {
+        *slot = (nibble(*high)? << 4) | nibble(*low)?;
+    }
+    Some(out)
+}
+
+macro_rules! id_type {
+    ($(#[$doc:meta])* $name:ident, $len:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name([u8; $len]);
+
+        impl $name {
+            /// Wraps the bytes.
+            pub const fn from_bytes(bytes: [u8; $len]) -> Self {
+                Self(bytes)
+            }
+
+            /// The bytes.
+            pub const fn as_bytes(&self) -> &[u8; $len] {
+                &self.0
+            }
+
+            /// Parses lowercase hexadecimal digits of exactly the right
+            /// length.
+            pub fn from_hex(text: &str) -> Option<Self> {
+                parse_hex(text).map(Self)
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write_hex(&self.0, f)
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, concat!(stringify!($name), "({})"), self)
+            }
+        }
+    };
+}
+
+id_type!(
+    /// Identifies this installation. A device signs it into every message,
+    /// so a signature made for one instance means nothing to another, even
+    /// when the same device key is paired with both.
+    InstanceId,
+    16
+);
+id_type!(
+    /// Identifies a device: the SHA-256 of its public key in the one form
+    /// the guard accepts (65 bytes, uncompressed).
+    DeviceId,
+    32
+);
+id_type!(
+    /// A single-use number issued by the guard. Repeats are detected by
+    /// this, never by comparing signatures.
+    Nonce,
+    16
+);
+
+impl DeviceId {
+    /// The identifier of the device with this public key.
+    pub fn of_public_key(sec1_uncompressed: &[u8; 65]) -> Self {
+        Self(Sha256::digest(sec1_uncompressed).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifiers_print_and_parse_strictly() {
+        let id = InstanceId::from_bytes([0xab; 16]);
+        assert_eq!(id.to_string(), "ab".repeat(16));
+        assert_eq!(InstanceId::from_hex(&id.to_string()), Some(id));
+        assert_eq!(
+            format!("{id:?}"),
+            format!("InstanceId({})", "ab".repeat(16))
+        );
+        for bad in [
+            "",
+            &"ab".repeat(15),
+            &"ab".repeat(17),
+            &"AB".repeat(16),
+            &"zz".repeat(16),
+        ] {
+            assert_eq!(InstanceId::from_hex(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            DeviceId::from_hex(&"cd".repeat(32)).map(|d| *d.as_bytes()),
+            Some([0xcd; 32])
+        );
+        assert_eq!(DeviceId::from_hex(&"cd".repeat(16)), None);
+    }
+
+    #[test]
+    fn a_device_is_named_by_the_hash_of_its_key() {
+        // SHA-256 of 65 zero bytes.
+        let id = DeviceId::of_public_key(&[0u8; 65]);
+        assert_eq!(
+            id.to_string(),
+            "98ce42deef51d40269d542f5314bef2c7468d401ad5d85168bfab4c0108f75f7"
+        );
+    }
+}

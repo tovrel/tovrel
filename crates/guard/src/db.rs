@@ -1,0 +1,348 @@
+//! The guard's database.
+//!
+//! One SQLite file, used through one connection on one thread.
+//!
+//! - **The guard never creates it.** A missing or foreign database at start
+//!   is an error, and the guard stops; it does not begin again with an empty
+//!   one, which would forget every revoked device and every pause.
+//!   [`Db::create`] is for the installer and for tests.
+//! - Settings are applied and then **read back**; a setting that didn't take
+//!   is an error:
+//!   - write-ahead log with `synchronous=FULL`, so a committed change
+//!     survives a power loss as far as the disk honours a flush;
+//!   - `secure_delete=ON`, so deleted content is overwritten in the file;
+//!   - `locking_mode=EXCLUSIVE`, so no other connection can open the
+//!     database while the guard has it. A second reader would also keep the
+//!     write-ahead log from being truncated after a deletion.
+//!
+//! None of this reaches backups, snapshots or what an SSD keeps.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags};
+
+use crate::ids::InstanceId;
+
+/// The schema this code reads and writes.
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+) STRICT;
+
+-- The roster. A device is never removed from it, only revoked: its
+-- identifier must not come back as a new device.
+CREATE TABLE devices (
+    id               BLOB PRIMARY KEY CHECK (length(id) = 32),
+    public_key       BLOB NOT NULL CHECK (length(public_key) = 65),
+    -- What the user called it. Text from outside: shown as plain text.
+    name             TEXT NOT NULL,
+    -- The salt of the commitment to the name that the adding device
+    -- signed. Deleted together with the name. NULL for a device paired
+    -- through the terminal's link, where no device signed for the name.
+    name_salt        BLOB CHECK (name_salt IS NULL OR length(name_salt) = 32),
+    -- NULL: added from the host terminal. Otherwise the device that signed.
+    added_by         BLOB,
+    added_at         INTEGER NOT NULL,
+    revoked_at       INTEGER,
+    last_verified_at INTEGER
+) STRICT;
+
+-- Every pause has a number of its own. AUTOINCREMENT, so that a number is
+-- never given out twice even after rows are deleted.
+CREATE TABLE pauses (
+    number     INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,
+    lifted_at  INTEGER,
+    lifted_by  BLOB
+) STRICT;
+
+-- The activity log. Records are only ever added. `record` is the canonical
+-- bytes of one record, `chain` their SHA-256.
+CREATE TABLE log (
+    seq    INTEGER PRIMARY KEY,
+    record BLOB NOT NULL,
+    chain  BLOB NOT NULL CHECK (length(chain) = 32)
+) STRICT;
+";
+
+/// Why the database could not be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbError {
+    /// The file is not there. It is not created.
+    Missing,
+    /// The file is there but is not this guard's database, or is of another
+    /// schema version.
+    NotOurs,
+    /// A required setting did not take effect.
+    Setting(&'static str),
+    /// SQLite refused an operation.
+    Sqlite,
+}
+
+impl core::fmt::Display for DbError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("the guard's database is missing"),
+            Self::NotOurs => f.write_str("the file is not this guard's database"),
+            Self::Setting(name) => write!(f, "database setting {name} did not take effect"),
+            Self::Sqlite => f.write_str("a database operation failed"),
+        }
+    }
+}
+
+impl core::error::Error for DbError {}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(_: rusqlite::Error) -> Self {
+        // SQLite's own text can quote values; it is not passed on.
+        Self::Sqlite
+    }
+}
+
+/// The guard's one connection.
+pub struct Db {
+    pub(crate) conn: Connection,
+}
+
+impl Db {
+    /// Creates a new database for a new instance. Fails if the file exists.
+    /// For the installer and for tests; the guard never calls this on its
+    /// own.
+    pub fn create(path: &Path, instance: InstanceId) -> Result<(), DbError> {
+        // The empty file is made first, and only if nothing is there: an
+        // existing database is never opened for creation.
+        std::fs::File::create_new(path).map_err(|_| DbError::Sqlite)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        configure(&conn)?;
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE;{SCHEMA}PRAGMA user_version = {SCHEMA_VERSION};COMMIT;"
+        ))?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('instance', ?1)",
+            [instance.as_bytes().as_slice()],
+        )?;
+        conn.close().map_err(|_| DbError::Sqlite)
+    }
+
+    /// Opens the existing database.
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        // SQLite would create an empty file for a missing path only with the
+        // CREATE flag, which is not given; this check gives a clear error.
+        if !path.is_file() {
+            return Err(DbError::Missing);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        configure(&conn)?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|_| DbError::NotOurs)?;
+        if version != SCHEMA_VERSION {
+            return Err(DbError::NotOurs);
+        }
+        Ok(Self { conn })
+    }
+
+    /// The instance this database belongs to.
+    pub fn instance(&self) -> Result<InstanceId, DbError> {
+        let bytes: Vec<u8> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'instance'", [], |row| {
+                row.get(0)
+            })
+            .map_err(|_| DbError::NotOurs)?;
+        <[u8; 16]>::try_from(bytes)
+            .map(InstanceId::from_bytes)
+            .map_err(|_| DbError::NotOurs)
+    }
+}
+
+fn configure(conn: &Connection) -> Result<(), DbError> {
+    // Each setting is written, then read back and compared.
+    let settings: [(&'static str, &str, &str); 5] = [
+        ("locking_mode", "EXCLUSIVE", "exclusive"),
+        ("journal_mode", "WAL", "wal"),
+        ("synchronous", "FULL", "2"),
+        ("secure_delete", "ON", "1"),
+        ("foreign_keys", "ON", "1"),
+    ];
+    for (name, value, expected) in settings {
+        // `PRAGMA x = y` may itself return a row; ignore it and ask again.
+        let _: Result<String, _> = conn.query_row(&format!("PRAGMA {name} = {value}"), [], text);
+        let seen = conn
+            .query_row(&format!("PRAGMA {name}"), [], text)
+            .map_err(|_| DbError::NotOurs)?;
+        if !seen.eq_ignore_ascii_case(expected) {
+            return Err(DbError::Setting(name));
+        }
+    }
+    Ok(())
+}
+
+/// A pragma's value as text, whether SQLite returns it as text or a number.
+fn text(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+    use rusqlite::types::ValueRef;
+    Ok(match row.get_ref(0)? {
+        ValueRef::Integer(number) => number.to_string(),
+        ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        ValueRef::Null | ValueRef::Real(_) | ValueRef::Blob(_) => String::new(),
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A directory that is removed when the test ends.
+    pub(crate) struct TempDir(pub(crate) PathBuf);
+
+    impl TempDir {
+        pub(crate) fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "guard-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        pub(crate) fn db(&self) -> PathBuf {
+            self.0.join("guard.db")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const INSTANCE: InstanceId = InstanceId::from_bytes([7; 16]);
+
+    #[test]
+    fn a_created_database_opens_with_every_setting_in_effect() {
+        let dir = TempDir::new();
+        Db::create(&dir.db(), INSTANCE).unwrap();
+        let db = Db::open(&dir.db()).unwrap();
+        assert_eq!(db.instance(), Ok(INSTANCE));
+        let pragma = |name: &str| -> String {
+            db.conn
+                .query_row(&format!("PRAGMA {name}"), [], text)
+                .unwrap()
+        };
+        assert_eq!(pragma("journal_mode"), "wal");
+        assert_eq!(pragma("synchronous"), "2");
+        assert_eq!(pragma("secure_delete"), "1");
+        assert_eq!(pragma("locking_mode"), "exclusive");
+        assert_eq!(pragma("user_version"), "1");
+    }
+
+    #[test]
+    fn a_missing_database_is_an_error_and_is_not_created() {
+        let dir = TempDir::new();
+        assert_eq!(Db::open(&dir.db()).err(), Some(DbError::Missing));
+        assert!(!dir.db().exists());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn creating_over_an_existing_database_fails() {
+        let dir = TempDir::new();
+        Db::create(&dir.db(), INSTANCE).unwrap();
+        assert!(Db::create(&dir.db(), InstanceId::from_bytes([8; 16])).is_err());
+        assert_eq!(Db::open(&dir.db()).unwrap().instance(), Ok(INSTANCE));
+    }
+
+    #[test]
+    fn a_file_that_is_not_the_guards_database_is_refused() {
+        let dir = TempDir::new();
+        // An empty file: SQLite takes it for an empty database.
+        std::fs::write(dir.db(), b"").unwrap();
+        assert_eq!(Db::open(&dir.db()).err(), Some(DbError::NotOurs));
+        // Not a database at all.
+        std::fs::write(dir.db(), b"this is not a database, it is a text file").unwrap();
+        assert!(Db::open(&dir.db()).is_err());
+        // Somebody else's database.
+        std::fs::remove_file(dir.db()).unwrap();
+        let other = Connection::open(dir.db()).unwrap();
+        other
+            .execute_batch("CREATE TABLE t (x); PRAGMA user_version = 7;")
+            .unwrap();
+        other.close().unwrap();
+        assert_eq!(Db::open(&dir.db()).err(), Some(DbError::NotOurs));
+    }
+
+    /// While the guard has the database, nothing else can read or write it.
+    #[test]
+    fn no_second_connection_can_use_the_database() {
+        let dir = TempDir::new();
+        Db::create(&dir.db(), INSTANCE).unwrap();
+        let db = Db::open(&dir.db()).unwrap();
+        // Touch it, so that the exclusive lock is really taken.
+        db.conn
+            .execute("INSERT INTO pauses (created_at) VALUES (1)", [])
+            .unwrap();
+
+        let second = Connection::open_with_flags(dir.db(), OpenFlags::SQLITE_OPEN_READ_ONLY);
+        let read = second.and_then(|conn| {
+            conn.query_row("SELECT count(*) FROM pauses", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        });
+        assert!(read.is_err(), "a second connection read {read:?}");
+        assert!(Db::open(&dir.db()).is_err());
+        drop(db);
+        assert!(Db::open(&dir.db()).is_ok());
+    }
+
+    /// Deleted content must not stay readable in the database file or its
+    /// write-ahead log.
+    #[test]
+    fn deleted_content_is_gone_from_the_files() {
+        let dir = TempDir::new();
+        Db::create(&dir.db(), INSTANCE).unwrap();
+        let db = Db::open(&dir.db()).unwrap();
+        let marker = b"MARKER-7f3a9c-THAT-MUST-NOT-REMAIN";
+        db.conn
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('m', ?1)",
+                [marker.as_slice()],
+            )
+            .unwrap();
+        let contains = |needle: &[u8]| {
+            ["guard.db", "guard.db-wal"].iter().any(|name| {
+                std::fs::read(dir.0.join(name))
+                    .map(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+                    .unwrap_or(false)
+            })
+        };
+        // Control: before deletion it really is in the files.
+        assert!(contains(marker), "the marker never reached the files");
+
+        db.conn
+            .execute("DELETE FROM meta WHERE key = 'm'", [])
+            .unwrap();
+        let (busy, _, _): (i64, i64, i64) = db
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0, "the checkpoint was blocked");
+        assert!(!contains(marker), "deleted content is still in the files");
+    }
+}

@@ -1,0 +1,480 @@
+//! The activity log: what the guard decided, in a chain.
+//!
+//! Only the guard writes it. Each record is written in the same database
+//! transaction as the change it describes, so a decision that can't be
+//! recorded is not carried out.
+//!
+//! A record is one object in the canonical encoding. It names its number,
+//! the chain value of the record before it, when it was written, what kind
+//! it is, and the kind's own members. Its chain value is the SHA-256 of
+//! those bytes. Changing, dropping or reordering a record breaks the chain
+//! from that point on.
+//!
+//! What the chain does and doesn't give:
+//!
+//! - A device that remembers a number and its chain value can tell whether
+//!   what it is shown later continues from there: it recomputes, it doesn't
+//!   compare a value somebody reports. [`verify`] is that computation.
+//! - It says nothing about records the device had not seen. The newest
+//!   records can be cut off, or rewritten with the chain recomputed, and no
+//!   check finds it. A guard can also show different devices different
+//!   chains. None of this is "tamper-proof".
+//!
+//! For an action a device signed, the record keeps the signature and the
+//! signed bytes, so that the device's agreement can be checked later
+//! against its public key instead of taking the guard's word. That is done
+//! only for actions whose signed bytes hold nothing but identifiers and
+//! choices, which is true of every action that exists so far. No record
+//! holds content, a host name, an address or a secret.
+//!
+//! Not here yet: records with deletable content and their salted hashes,
+//! the append-only file next to the database, retention and checkpoints,
+//! accounting of the log's space, and the head a device signs.
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+use tovrel_manifest::{Int, Key, Value, decode, encode};
+
+use crate::ids::DeviceId;
+
+/// The chain value before the first record.
+pub const GENESIS: [u8; 32] = [0; 32];
+
+/// How deeply a record nests: one object.
+const RECORD_DEPTH: usize = 1;
+
+/// A device's agreement, as kept in a record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signed {
+    /// The device that signed.
+    pub device: DeviceId,
+    /// The exact bytes it signed. They are canonical text.
+    pub bytes: Vec<u8>,
+    /// Its signature, as it was submitted.
+    pub signature: [u8; 64],
+}
+
+/// What a record says happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// A device was put on the roster from the host terminal.
+    DeviceEnrolled {
+        /// The new device.
+        device: DeviceId,
+    },
+    /// A device was added because an existing device agreed to it.
+    DeviceAdded {
+        /// The new device.
+        device: DeviceId,
+        /// The agreement of the device that added it. It covers the new
+        /// public key and a commitment to the name, not the name.
+        signed: Signed,
+    },
+    /// A device was revoked.
+    DeviceRevoked {
+        /// The device that was revoked.
+        target: DeviceId,
+        /// The agreement of the device that asked for it.
+        signed: Signed,
+    },
+    /// Everything was paused. No signature is needed for that.
+    Paused {
+        /// The number of the pause.
+        pause: u64,
+    },
+    /// A pause was lifted.
+    Resumed {
+        /// The number of the pause that was lifted.
+        pause: u64,
+        /// The agreement of the device that lifted it.
+        signed: Signed,
+    },
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// The bytes of a record. `None` if a number is too large for the encoding
+/// or the signed bytes are not text, neither of which the guard produces.
+fn record_bytes(seq: u64, prev: &[u8; 32], at: i64, entry: &Entry) -> Option<Vec<u8>> {
+    let mut record = BTreeMap::new();
+    let mut put = |key: &str, value: Value| -> Option<()> {
+        record.insert(Key::new(key)?, value);
+        Some(())
+    };
+    put("seq", Value::Int(Int::new(seq)?))?;
+    put("prev", Value::Str(hex(prev)))?;
+    put("at", Value::Int(Int::new(u64::try_from(at).ok()?)?))?;
+    let (kind, signed) = match entry {
+        Entry::DeviceEnrolled { device } => {
+            put("device", Value::Str(device.to_string()))?;
+            put("by", Value::Str("terminal".to_owned()))?;
+            ("device-enrolled", None)
+        }
+        Entry::DeviceAdded { device, signed } => {
+            put("device", Value::Str(device.to_string()))?;
+            ("device-added", Some(signed))
+        }
+        Entry::DeviceRevoked { target, signed } => {
+            put("device", Value::Str(target.to_string()))?;
+            ("device-revoked", Some(signed))
+        }
+        Entry::Paused { pause } => {
+            put("pause", Value::Int(Int::new(*pause)?))?;
+            ("paused", None)
+        }
+        Entry::Resumed { pause, signed } => {
+            put("pause", Value::Int(Int::new(*pause)?))?;
+            ("resumed", Some(signed))
+        }
+    };
+    put("kind", Value::Str(kind.to_owned()))?;
+    if let Some(signed) = signed {
+        put("signer", Value::Str(signed.device.to_string()))?;
+        put(
+            "signed",
+            Value::Str(String::from_utf8(signed.bytes.clone()).ok()?),
+        )?;
+        put("signature", Value::Str(hex(&signed.signature)))?;
+    }
+    Some(encode(&Value::Object(record)))
+}
+
+/// The chain value of a record: the hash of its bytes, which include the
+/// chain value before it.
+pub fn chain_value(record: &[u8]) -> [u8; 32] {
+    Sha256::digest(record).into()
+}
+
+/// Why appending failed. Whatever was being decided must then not happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppendError;
+
+/// Appends a record inside the caller's transaction and returns its number.
+pub(crate) fn append(conn: &Connection, at: i64, entry: &Entry) -> Result<u64, AppendError> {
+    let last: Option<(i64, Vec<u8>)> = conn
+        .query_row(
+            "SELECT seq, chain FROM log ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AppendError)?;
+    let (seq, prev) = match last {
+        None => (1u64, GENESIS),
+        Some((seq, chain)) => (
+            u64::try_from(seq)
+                .ok()
+                .and_then(|seq| seq.checked_add(1))
+                .ok_or(AppendError)?,
+            <[u8; 32]>::try_from(chain).map_err(|_| AppendError)?,
+        ),
+    };
+    let record = record_bytes(seq, &prev, at, entry).ok_or(AppendError)?;
+    let chain = chain_value(&record);
+    conn.execute(
+        "INSERT INTO log (seq, record, chain) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            i64::try_from(seq).map_err(|_| AppendError)?,
+            record,
+            chain.as_slice()
+        ],
+    )
+    .map_err(|_| AppendError)?;
+    Ok(seq)
+}
+
+/// Reads the records after number `after`, in order, as their bytes.
+pub(crate) fn read_after(conn: &Connection, after: u64) -> rusqlite::Result<Vec<Vec<u8>>> {
+    let after = i64::try_from(after).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare("SELECT record FROM log WHERE seq > ?1 ORDER BY seq")?;
+    let rows = statement.query_map([after], |row| row.get(0))?;
+    rows.collect()
+}
+
+/// Why a run of records does not continue a remembered point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainError {
+    /// A record is not in the canonical form or lacks its number or its
+    /// link.
+    Malformed {
+        /// The position in the run that was given, from 0.
+        index: usize,
+    },
+    /// A record's number is not the one that follows.
+    OutOfOrder {
+        /// The position in the run.
+        index: usize,
+    },
+    /// A record does not link to the chain value before it: something
+    /// before this point was changed, dropped or replaced.
+    Broken {
+        /// The position in the run.
+        index: usize,
+    },
+}
+
+/// Checks that `records` are the records numbered `after + 1` onwards and
+/// that they continue from `remembered`, the chain value of record `after`
+/// (or [`GENESIS`] for `after == 0`). Returns the chain value of the last
+/// one.
+///
+/// This is what a device does with the point it remembers. It proves only
+/// that these records continue from that point; see the module text for
+/// what it can't show.
+pub fn verify(
+    after: u64,
+    remembered: &[u8; 32],
+    records: &[Vec<u8>],
+) -> Result<[u8; 32], ChainError> {
+    let mut chain = *remembered;
+    let mut expected_seq = after;
+    for (index, record) in records.iter().enumerate() {
+        let malformed = ChainError::Malformed { index };
+        let Ok(Value::Object(members)) = decode(record, RECORD_DEPTH) else {
+            return Err(malformed);
+        };
+        let member = |name: &str| Key::new(name).and_then(|key| members.get(&key));
+        let (Some(Value::Int(seq)), Some(Value::Str(prev))) = (member("seq"), member("prev"))
+        else {
+            return Err(malformed);
+        };
+        expected_seq = expected_seq.checked_add(1).ok_or(malformed)?;
+        if seq.get() != expected_seq {
+            return Err(ChainError::OutOfOrder { index });
+        }
+        if *prev != hex(&chain) {
+            return Err(ChainError::Broken { index });
+        }
+        chain = chain_value(record);
+    }
+    Ok(chain)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn device(n: u8) -> DeviceId {
+        DeviceId::from_bytes([n; 32])
+    }
+
+    fn signed(n: u8) -> Signed {
+        Signed {
+            device: device(n),
+            bytes: br#"{"a":1}"#.to_vec(),
+            signature: [n; 64],
+        }
+    }
+
+    /// A chain of five records, built without a database.
+    fn sample() -> Vec<Vec<u8>> {
+        let entries = [
+            Entry::DeviceEnrolled { device: device(1) },
+            Entry::Paused { pause: 1 },
+            Entry::Resumed {
+                pause: 1,
+                signed: signed(1),
+            },
+            Entry::Paused { pause: 2 },
+            Entry::DeviceRevoked {
+                target: device(1),
+                signed: signed(1),
+            },
+        ];
+        let mut prev = GENESIS;
+        let mut records = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let record =
+                record_bytes(index as u64 + 1, &prev, 1_796_000_000 + index as i64, entry).unwrap();
+            prev = chain_value(&record);
+            records.push(record);
+        }
+        records
+    }
+
+    #[test]
+    fn a_record_is_fixed_text() {
+        let record = record_bytes(1, &GENESIS, 1_796_000_000, &Entry::Paused { pause: 3 }).unwrap();
+        assert_eq!(
+            String::from_utf8(record).unwrap(),
+            format!(
+                "{{\"at\":1796000000,\"kind\":\"paused\",\"pause\":3,\"prev\":\"{}\",\"seq\":1}}",
+                "00".repeat(32)
+            )
+        );
+        let record = record_bytes(
+            2,
+            &[0xab; 32],
+            5,
+            &Entry::Resumed {
+                pause: 3,
+                signed: signed(7),
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(record).unwrap();
+        // The signed bytes are kept as they were, inside a string.
+        assert!(text.contains(r#""signed":"{\"a\":1}""#), "{text}");
+        assert!(text.contains(&format!("\"signature\":\"{}\"", "07".repeat(64))));
+        assert!(text.contains(&format!("\"signer\":\"{}\"", "07".repeat(32))));
+    }
+
+    #[test]
+    fn an_untouched_chain_verifies_from_the_start_and_from_any_point() {
+        let records = sample();
+        let head = verify(0, &GENESIS, &records).unwrap();
+        assert_eq!(head, chain_value(&records[4]));
+        for remembered in 1..records.len() {
+            let chain = chain_value(&records[remembered - 1]);
+            assert_eq!(
+                verify(remembered as u64, &chain, &records[remembered..]),
+                Ok(head)
+            );
+        }
+        // Nothing new: the remembered value is the head.
+        assert_eq!(verify(5, &head, &[]), Ok(head));
+    }
+
+    #[test]
+    fn a_changed_record_breaks_the_chain_at_the_next_one() {
+        let records = sample();
+        for changed in 0..records.len() - 1 {
+            let mut tampered = records.clone();
+            // A pause number, a device, a time: any member.
+            let text = String::from_utf8(tampered[changed].clone()).unwrap();
+            tampered[changed] = text.replacen("\"at\":1796", "\"at\":1797", 1).into_bytes();
+            assert_ne!(tampered[changed], records[changed]);
+            assert_eq!(
+                verify(0, &GENESIS, &tampered),
+                Err(ChainError::Broken { index: changed + 1 })
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_reordered_and_repeated_records_are_found() {
+        let records = sample();
+        let mut dropped = records.clone();
+        dropped.remove(2);
+        assert_eq!(
+            verify(0, &GENESIS, &dropped),
+            Err(ChainError::OutOfOrder { index: 2 })
+        );
+        let mut swapped = records.clone();
+        swapped.swap(1, 2);
+        assert_eq!(
+            verify(0, &GENESIS, &swapped),
+            Err(ChainError::OutOfOrder { index: 1 })
+        );
+        let mut repeated = records.clone();
+        repeated.insert(3, records[2].clone());
+        assert_eq!(
+            verify(0, &GENESIS, &repeated),
+            Err(ChainError::OutOfOrder { index: 3 })
+        );
+        // The first record missing.
+        assert_eq!(
+            verify(0, &GENESIS, &records[1..]),
+            Err(ChainError::OutOfOrder { index: 0 })
+        );
+    }
+
+    /// The attack a chain alone doesn't stop: change an old record and
+    /// recompute everything after it. A device that remembers a point at or
+    /// after the change sees the break; verifying from the start does not.
+    #[test]
+    fn a_recomputed_chain_is_found_only_from_a_remembered_point() {
+        let records = sample();
+        let remembered_seq = 3u64;
+        let remembered = chain_value(&records[2]);
+
+        // Rewrite record 2 (a pause with another number) and rebuild 2..5.
+        let mut forged = vec![records[0].clone()];
+        let mut prev = chain_value(&records[0]);
+        let entries = [
+            Entry::Paused { pause: 9 },
+            Entry::Resumed {
+                pause: 9,
+                signed: signed(1),
+            },
+            Entry::Paused { pause: 2 },
+            Entry::DeviceRevoked {
+                target: device(1),
+                signed: signed(1),
+            },
+        ];
+        for (offset, entry) in entries.iter().enumerate() {
+            let record = record_bytes(
+                offset as u64 + 2,
+                &prev,
+                1_796_000_001 + offset as i64,
+                entry,
+            )
+            .unwrap();
+            prev = chain_value(&record);
+            forged.push(record);
+        }
+        // From the start, the forged chain is perfectly consistent.
+        assert!(verify(0, &GENESIS, &forged).is_ok());
+        // From what the device remembers, it is not.
+        assert_eq!(
+            verify(remembered_seq, &remembered, &forged[3..]),
+            Err(ChainError::Broken { index: 0 })
+        );
+    }
+
+    /// What no check finds, pinned down so that nobody claims otherwise.
+    #[test]
+    fn cutting_off_the_newest_records_is_not_found() {
+        let records = sample();
+        let shorter = &records[..3];
+        assert_eq!(verify(0, &GENESIS, shorter), Ok(chain_value(&records[2])));
+    }
+
+    #[test]
+    fn records_that_are_not_canonical_are_refused() {
+        let records = sample();
+        for bad in [
+            b"".to_vec(),
+            b"{}".to_vec(),
+            b"[1]".to_vec(),
+            b"{\"seq\":1}".to_vec(),
+            format!("{{\"prev\":\"{}\"}}", "00".repeat(32)).into_bytes(),
+            format!("{{\"prev\":\"{}\",\"seq\":\"1\"}}", "00".repeat(32)).into_bytes(),
+            format!("{{\"prev\":\"{}\", \"seq\":1}}", "00".repeat(32)).into_bytes(),
+            format!("{{\"seq\":1,\"prev\":\"{}\"}}", "00".repeat(32)).into_bytes(),
+            format!(
+                "{{\"prev\":\"{}\",\"seq\":1,\"x\":{{\"y\":1}}}}",
+                "00".repeat(32)
+            )
+            .into_bytes(),
+        ] {
+            assert_eq!(
+                verify(0, &GENESIS, std::slice::from_ref(&bad)),
+                Err(ChainError::Malformed { index: 0 }),
+                "{}",
+                String::from_utf8_lossy(&bad)
+            );
+        }
+        // An upper-case link is not the same link.
+        let upper = String::from_utf8(records[1].clone()).unwrap();
+        let prev = hex(&chain_value(&records[0]));
+        let upper = upper.replace(&prev, &prev.to_uppercase());
+        if upper.as_bytes() != records[1] {
+            assert_eq!(
+                verify(1, &chain_value(&records[0]), &[upper.into_bytes()]),
+                Err(ChainError::Broken { index: 0 })
+            );
+        }
+    }
+}

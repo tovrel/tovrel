@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/brand",
+    "crates/guard",
     "crates/launch-wire",
     "crates/launch",
     "crates/manifest",
