@@ -1,0 +1,15 @@
+[package]
+name = "tovrel-ops"
+description = "The parameters of operations, parsed by one piece of code in the guard and in the connectors."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Only the encoding of signed content, on purpose: the guard links this crate.
+[dependencies]
+tovrel-manifest = { path = "../manifest" }
+
+[lints]
+workspace = true

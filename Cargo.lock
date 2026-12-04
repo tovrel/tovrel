@@ -433,6 +433,7 @@ dependencies = [
  "sha2",
  "tovrel-brand",
  "tovrel-manifest",
+ "tovrel-ops",
 ]
 
 [[package]]
@@ -452,6 +453,13 @@ version = "0.0.0"
 [[package]]
 name = "tovrel-manifest"
 version = "0.0.0"
+
+[[package]]
+name = "tovrel-ops"
+version = "0.0.0"
+dependencies = [
+ "tovrel-manifest",
+]
 
 [[package]]
 name = "typenum"

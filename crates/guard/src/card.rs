@@ -482,7 +482,7 @@ pub(crate) mod tests {
         );
 
         // Another card for other content: another salt and another nonce.
-        let other = br#"{"body":"Bye.","subject":"Hi","to":["a@example.com"]}"#;
+        let other = br#"{"bcc":[],"body":"Bye.","cc":[],"subject":"Hi","to":["a@example.com"]}"#;
         let send = submission(2, Some(mail), Operation::MailSend, other);
         let second = card_in(guard.submit_action(&send, at(4)).unwrap());
         let bytes = guard.card_manifest(second).unwrap().unwrap();
@@ -605,7 +605,7 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let (mut guard, device, mail, card) = with_card(&dir);
         let id = device.key.device_id();
-        let other = br#"{"body":"Hello.","subject":"Hi","to":["b@example.com"]}"#;
+        let other = br#"{"bcc":[],"body":"Hello.","cc":[],"subject":"Hi","to":["b@example.com"]}"#;
         let send = submission(2, Some(mail), Operation::MailSend, other);
         let second = card_in(guard.submit_action(&send, at(4)).unwrap());
 
@@ -696,7 +696,7 @@ pub(crate) mod tests {
     fn while_paused_a_card_can_be_rejected_and_not_approved() {
         let dir = TempDir::new();
         let (mut guard, device, mail, card) = with_card(&dir);
-        let other = br#"{"body":"Bye.","subject":"Hi","to":["a@example.com"]}"#;
+        let other = br#"{"bcc":[],"body":"Bye.","cc":[],"subject":"Hi","to":["a@example.com"]}"#;
         let send = submission(2, Some(mail), Operation::MailSend, other);
         let second = card_in(guard.submit_action(&send, at(4)).unwrap());
         let pause = guard.pause(at(5)).unwrap();
@@ -760,7 +760,9 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let (mut guard, device, mail) = ready(&dir, true);
         let marker = "MARKER-c4rd00-THAT-MUST-NOT-REMAIN";
-        let params = format!("{{\"body\":\"{marker}\"}}");
+        let params = format!(
+            "{{\"bcc\":[],\"body\":\"{marker}\",\"cc\":[],\"subject\":\"s\",\"to\":[\"a@example.com\"]}}"
+        );
         let send = submission(1, Some(mail), Operation::MailSend, params.as_bytes());
         let card = card_in(guard.submit_action(&send, at(4)).unwrap());
         let manifest = guard.card_manifest(card).unwrap().unwrap();

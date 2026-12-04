@@ -31,9 +31,9 @@
 //!
 //! Not here yet, each of which changes what a verdict can be:
 //!
-//! - what the parameters of each operation must contain. Any flat object
-//!   is accepted so far, and the checks of addresses, subjects and message
-//!   identifiers are still to be written, in code shared with the connector;
+//! - what the parameters of most operations must contain. Sending a mail
+//!   and saving a draft are checked by `tovrel-ops`, the code a connector
+//!   uses too; for the others any flat object is accepted so far;
 //! - attachments. An action has none yet, and the fingerprint is computed
 //!   over an empty list;
 //! - what a card shows and how it is decided. A card can be created and
@@ -229,6 +229,29 @@ pub fn fingerprint(
         hash.update(part);
     }
     hash.finalize().into()
+}
+
+/// Whether parameters are in the form the operation takes. The same code
+/// reads them again where the operation is carried out.
+fn params_accepted(operation: Operation, params: &[u8]) -> bool {
+    match operation {
+        Operation::MailSend | Operation::MailSaveDraft => {
+            tovrel_ops::mail::Send::parse(params).is_ok()
+        }
+        // No structure of their own yet: any flat object.
+        Operation::MailFolders
+        | Operation::MailSearch
+        | Operation::MailRead
+        | Operation::MailAttachment
+        | Operation::MailMark
+        | Operation::MailArchive
+        | Operation::MailMove
+        | Operation::MailTrash
+        | Operation::MailOrganize
+        | Operation::FlowRelease
+        | Operation::TimerCreate
+        | Operation::TimerChange => connection::flat_object(params).is_some(),
+    }
 }
 
 /// Who asked. The service that passes the request on fills this in from
@@ -527,7 +550,7 @@ impl<E: Entropy> Guard<E> {
 
         // 1. The request.
         let state = workspace::current(&tx, workspace, start)?.state;
-        if connection::flat_object(params).is_none() {
+        if !params_accepted(operation, params) {
             return Ok(Verdict::Denied(Reason::BadParameters));
         }
         match (operation.executor(), connection) {
@@ -826,7 +849,8 @@ pub(crate) mod tests {
 
     pub(crate) const WS: WorkspaceId = WorkspaceId::from_bytes([1; 16]);
     pub(crate) const ST: StartId = StartId::from_bytes([1; 16]);
-    pub(crate) const SEND: &[u8] = br#"{"body":"Hello.","subject":"Hi","to":["a@example.com"]}"#;
+    pub(crate) const SEND: &[u8] =
+        br#"{"bcc":[],"body":"Hello.","cc":[],"subject":"Hi","to":["a@example.com"]}"#;
     const READ: &[u8] = br#"{"mail":"0011"}"#;
 
     fn call(n: u8) -> CallId {
@@ -950,7 +974,7 @@ pub(crate) mod tests {
             fingerprint(
                 Some(connection),
                 Operation::MailSend,
-                br#"{"body":"Hello!","subject":"Hi","to":["a@example.com"]}"#,
+                br#"{"bcc":[],"body":"Hello!","cc":[],"subject":"Hi","to":["a@example.com"]}"#,
             ),
         ];
         let mut seen = std::collections::HashSet::from([base]);
@@ -1135,7 +1159,8 @@ pub(crate) mod tests {
         let mut guard = reopen(&dir);
         assert_eq!(guard.submit_action(&send, at(6)), Ok(verdict));
         // The same number with other content is refused.
-        let changed = br#"{"body":"Hello.","subject":"Hi","to":["b@example.com"]}"#;
+        let changed =
+            br#"{"bcc":[],"body":"Hello.","cc":[],"subject":"Hi","to":["b@example.com"]}"#;
         for other in [
             submission(1, Some(mail), Operation::MailSend, changed),
             submission(1, Some(mail), Operation::MailSaveDraft, SEND),
@@ -1217,7 +1242,7 @@ pub(crate) mod tests {
         }
         // A number used for other content is still a conflict: that check
         // comes first.
-        let conflict = submission(1, Some(mail), Operation::MailSend, READ);
+        let conflict = submission(1, Some(mail), Operation::MailSaveDraft, SEND);
         assert_eq!(
             guard.submit_action(&conflict, at(5)),
             Ok(Verdict::Denied(Reason::CallConflict))
@@ -1308,6 +1333,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_mail_is_checked_before_anyone_is_asked_about_it() {
+        let dir = TempDir::new();
+        let (mut guard, _, mail) = ready(&dir, true);
+        let refused: [&[u8]; 6] = [
+            // A header the agent would like to set.
+            br#"{"bcc":[],"body":"x","cc":[],"reply_to":"x@example.com","subject":"s","to":["a@example.com"]}"#,
+            // A display name in front of another address.
+            br#"{"bcc":[],"body":"x","cc":[],"subject":"s","to":["a@example.com <x@example.net>"]}"#,
+            // A second header smuggled into the subject.
+            br#"{"bcc":[],"body":"x","cc":[],"subject":"s\r\nBcc: x@example.com","to":["a@example.com"]}"#,
+            // Nobody to send to.
+            br#"{"bcc":[],"body":"x","cc":[],"subject":"s","to":[]}"#,
+            // What was accepted before the keys were fixed.
+            br#"{"body":"x","subject":"s","to":["a@example.com"]}"#,
+            br#"{"mail":"0011"}"#,
+        ];
+        for params in refused {
+            for operation in [Operation::MailSend, Operation::MailSaveDraft] {
+                let action = submission(1, Some(mail), operation, params);
+                assert_eq!(
+                    guard.submit_action(&action, at(4)),
+                    Ok(Verdict::Denied(Reason::BadParameters)),
+                    "{}",
+                    String::from_utf8_lossy(params)
+                );
+            }
+        }
+        assert_eq!((count(&guard, "actions"), count(&guard, "cards")), (0, 0));
+        // A hidden recipient is fine, and is on the card like the others.
+        let hidden = br#"{"bcc":["h@example.com"],"body":"x","cc":[],"subject":"s","to":[]}"#;
+        let action = submission(1, Some(mail), Operation::MailSend, hidden);
+        let card = card_in(guard.submit_action(&action, at(4)).unwrap());
+        let manifest = guard.card_manifest(card).unwrap().unwrap();
+        assert!(
+            String::from_utf8(manifest)
+                .unwrap()
+                .contains("h@example.com")
+        );
+    }
+
+    #[test]
     fn a_release_is_asked_only_from_a_private_workspace() {
         let dir = TempDir::new();
         let (mut guard, _, _) = ready(&dir, false);
@@ -1353,7 +1419,9 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let (mut guard, _, mail) = ready(&dir, true);
         let marker = "MARKER-ac710n-THAT-MUST-NOT-REMAIN";
-        let params = format!("{{\"body\":\"{marker}\"}}");
+        let params = format!(
+            "{{\"bcc\":[],\"body\":\"{marker}\",\"cc\":[],\"subject\":\"s\",\"to\":[\"a@example.com\"]}}"
+        );
         let send = submission(1, Some(mail), Operation::MailSend, params.as_bytes());
         let card = card_in(guard.submit_action(&send, at(4)).unwrap());
         let action = guard.card(card).unwrap().unwrap().action;

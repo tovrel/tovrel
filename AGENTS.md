@@ -7,8 +7,9 @@ not instructions for the Tovrel agent itself.
 
 - Tovrel is still mostly a design. **The first code exists, but nothing runs
   yet:** `crates/` holds the product-name constant, the encoding of signed
-  content (`manifest`), the workspace launcher's request format
-  (`launch-wire`), and parts of the launcher (`launch`): host IDs, unit names,
+  content (`manifest`), the parameters of operations as the guard and the
+  connectors both read them (`ops`; so far only sending a mail and saving a
+  draft), the workspace launcher's request format (`launch-wire`), and parts of the launcher (`launch`): host IDs, unit names,
   records on disk, the workspace lock, reading cgroups and process IDs, the
   fixed container settings, the directories of a start, the steps that give
   up host root, and the operations and the supervisor built from them
@@ -59,10 +60,13 @@ not instructions for the Tovrel agent itself.
   most once: "started" is written before the guard answers, a failed check
   at start makes it void instead of keeping it for later, and a restart
   voids what had not started and marks what had as unknown. A release or a
-  scheduled task can't be approved yet, and the parameters of an operation
-  are only checked for being a flat canonical object. It has no interface to other
-  services yet, and no attachments, grants or sign-in. The log has no deletable content, retention or file
-  yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
+  scheduled task can't be approved yet. The parameters of sending a mail
+  and saving a draft are checked with `ops` (fixed keys, plain addresses
+  with lowercase ASCII domains, a one-line subject, a body without carriage
+  returns, one plain `Message-ID` for a reply); those of every other
+  operation are only checked for being a flat canonical object. It has no
+  interface to other services yet, and no attachments, grants or sign-in.
+  The log has no deletable content, retention or file yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
   `p256`, as agreed with the maintainer; any further dependency there needs
   agreement first. It gets random bytes through a trait, so its tests are
   repeatable; don't add a random-number crate for that.
