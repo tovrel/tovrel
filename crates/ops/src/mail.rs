@@ -45,6 +45,8 @@
 
 use tovrel_manifest::{Key, Value, decode};
 
+pub use crate::ParamError;
+
 /// How deeply these parameters nest: the object, and the lists in it.
 const DEPTH: usize = 2;
 
@@ -58,25 +60,6 @@ const DOMAIN_MAX: usize = 253;
 /// The longest `Message-ID` that fits a header line (RFC 5322, 2.1.1: 998
 /// bytes, less the shortest folding before it).
 const MESSAGE_ID_MAX: usize = 997;
-
-/// Why parameters were refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParamError {
-    /// Not the canonical writing of an object with exactly the expected
-    /// keys and types.
-    Shape,
-    /// An address is not a plain `local@domain` in the accepted form.
-    Address,
-    /// No address in `to`, `cc` or `bcc`.
-    NoRecipient,
-    /// The subject has a line break, a control character or a character
-    /// that changes the direction of text.
-    Subject,
-    /// The body has a carriage return.
-    Body,
-    /// `in_reply_to` is not a `Message-ID` in the accepted form.
-    MessageId,
-}
 
 /// A checked address.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -38,7 +38,8 @@ use sha2::{Digest, Sha256};
 use tovrel_manifest::{Int, Key, Value, decode, encode};
 
 use crate::ids::{
-    ActionId, CardId, ConnectionId, DeviceId, ExternalId, StartId, SwitchId, WorkspaceId,
+    ActionId, CardId, ConnectionId, DeviceId, ExternalId, ReleaseId, StartId, SwitchId, TimerId,
+    WorkspaceId,
 };
 use crate::workspace::{Origin, State};
 
@@ -212,6 +213,33 @@ pub enum Entry {
         /// The decision of the device that rejected.
         signed: Signed,
     },
+    /// A release was approved. One open workspace can be created from it.
+    ReleaseApproved {
+        /// The card.
+        card: CardId,
+        /// The release.
+        release: ReleaseId,
+        /// The agreement of the device that approved.
+        signed: Signed,
+    },
+    /// A release was used: this open workspace was created from it.
+    ReleaseUsed {
+        /// The release.
+        release: ReleaseId,
+        /// The new workspace.
+        workspace: WorkspaceId,
+    },
+    /// The settings of a scheduled task were confirmed.
+    TimerConfirmed {
+        /// The card.
+        card: CardId,
+        /// The scheduled task.
+        timer: TimerId,
+        /// The version these settings now are.
+        version: u64,
+        /// The agreement of the device that confirmed.
+        signed: Signed,
+    },
     /// An external operation was allowed to start. This is on disk before
     /// the answer is given.
     ExternalStarted {
@@ -362,6 +390,31 @@ fn record_bytes(seq: u64, prev: &[u8; 32], at: i64, entry: &Entry) -> Option<Vec
         Entry::CardRejected { card, signed } => {
             put("card", Value::Str(card.to_string()))?;
             ("card-rejected", Some(signed))
+        }
+        Entry::ReleaseApproved {
+            card,
+            release,
+            signed,
+        } => {
+            put("card", Value::Str(card.to_string()))?;
+            put("release", Value::Str(release.to_string()))?;
+            ("release-approved", Some(signed))
+        }
+        Entry::ReleaseUsed { release, workspace } => {
+            put("release", Value::Str(release.to_string()))?;
+            put("workspace", Value::Str(workspace.to_string()))?;
+            ("release-used", None)
+        }
+        Entry::TimerConfirmed {
+            card,
+            timer,
+            version,
+            signed,
+        } => {
+            put("card", Value::Str(card.to_string()))?;
+            put("timer", Value::Str(timer.to_string()))?;
+            put("version", Value::Int(Int::new(*version)?))?;
+            ("timer-confirmed", Some(signed))
         }
         Entry::ExternalStarted { external } => {
             put("external", Value::Str(external.to_string()))?;

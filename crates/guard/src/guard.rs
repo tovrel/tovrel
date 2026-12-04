@@ -132,8 +132,15 @@ pub enum Denied {
     UnknownCard,
     /// The card is no longer pending: it was decided or withdrawn.
     CardClosed,
-    /// Approving this kind of card isn't built yet. It can be rejected.
-    CannotApproveYet,
+    /// No release has this identifier.
+    UnknownRelease,
+    /// The release was used for another workspace, or withdrawn.
+    ReleaseUsed,
+    /// No scheduled task has this identifier.
+    UnknownTimer,
+    /// The scheduled task's settings are no longer the version the change
+    /// was made from.
+    ChangedTimer,
     /// No external operation has this identifier.
     UnknownExternal,
     /// The external operation is not in the state this needs. One that was
@@ -187,7 +194,10 @@ impl core::fmt::Display for Denied {
             Self::ChangedConfig => "not the connection's configuration",
             Self::UnknownCard => "unknown card",
             Self::CardClosed => "card is no longer pending",
-            Self::CannotApproveYet => "this kind of card can't be approved yet",
+            Self::UnknownRelease => "unknown release",
+            Self::ReleaseUsed => "release was used or withdrawn",
+            Self::UnknownTimer => "unknown scheduled task",
+            Self::ChangedTimer => "scheduled task has other settings now",
             Self::UnknownExternal => "unknown external operation",
             Self::WrongExternalState => "external operation is not in the required state",
             Self::BadReceipt => "receipt is not valid for this read",

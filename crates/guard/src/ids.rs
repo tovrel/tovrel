@@ -139,6 +139,17 @@ id_type!(
     ExternalId,
     16
 );
+id_type!(
+    /// Identifies a release: one approval for text to leave a private
+    /// workspace, good for creating one open workspace.
+    ReleaseId,
+    16
+);
+id_type!(
+    /// Identifies a repeating scheduled task.
+    TimerId,
+    16
+);
 
 impl DeviceId {
     /// The identifier of the device with this public key.

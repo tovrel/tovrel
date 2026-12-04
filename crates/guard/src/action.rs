@@ -31,9 +31,10 @@
 //!
 //! Not here yet, each of which changes what a verdict can be:
 //!
-//! - what the parameters of most operations must contain. Sending a mail
-//!   and saving a draft are checked by `tovrel-ops`, the code a connector
-//!   uses too; for the others any flat object is accepted so far;
+//! - what the parameters of reading and organizing mail must contain.
+//!   Sending a mail, saving a draft, a release and a scheduled task are
+//!   checked by `tovrel-ops`, the code a connector uses too; for the others
+//!   any flat object is accepted so far;
 //! - attachments. An action has none yet, and the fingerprint is computed
 //!   over an empty list;
 //! - what a card shows and how it is decided. A card can be created and
@@ -238,6 +239,9 @@ fn params_accepted(operation: Operation, params: &[u8]) -> bool {
         Operation::MailSend | Operation::MailSaveDraft => {
             tovrel_ops::mail::Send::parse(params).is_ok()
         }
+        Operation::FlowRelease => tovrel_ops::flow::Release::parse(params).is_ok(),
+        Operation::TimerCreate => tovrel_ops::timer::Schedule::parse(params, false).is_ok(),
+        Operation::TimerChange => tovrel_ops::timer::Schedule::parse(params, true).is_ok(),
         // No structure of their own yet: any flat object.
         Operation::MailFolders
         | Operation::MailSearch
@@ -247,10 +251,7 @@ fn params_accepted(operation: Operation, params: &[u8]) -> bool {
         | Operation::MailArchive
         | Operation::MailMove
         | Operation::MailTrash
-        | Operation::MailOrganize
-        | Operation::FlowRelease
-        | Operation::TimerCreate
-        | Operation::TimerChange => connection::flat_object(params).is_some(),
+        | Operation::MailOrganize => connection::flat_object(params).is_some(),
     }
 }
 
@@ -506,6 +507,12 @@ pub(crate) fn clear_workspace(
         let card = CardId::from_bytes(id16(card)?);
         log::append(conn, now.unix_seconds, &Entry::CardWithdrawn { card })?;
     }
+    // An approved release that was not used can't be used any more.
+    conn.execute(
+        "UPDATE releases SET void_at = ?1 WHERE used_by IS NULL AND void_at IS NULL \
+         AND action IN (SELECT id FROM actions WHERE workspace = ?2)",
+        rusqlite::params![now.unix_seconds, workspace.as_bytes().as_slice()],
+    )?;
     // Approved but not started: it will not start.
     conn.execute(
         "UPDATE externals SET state = 5, closed_at = ?1 WHERE state = 0 \
@@ -851,6 +858,9 @@ pub(crate) mod tests {
     pub(crate) const ST: StartId = StartId::from_bytes([1; 16]);
     pub(crate) const SEND: &[u8] =
         br#"{"bcc":[],"body":"Hello.","cc":[],"subject":"Hi","to":["a@example.com"]}"#;
+    pub(crate) const RELEASE: &[u8] = br#"{"text":"What is the weather in Paris?"}"#;
+    pub(crate) const TIMER: &[u8] = br#"{"connections":[],"missed":"run_once","private":false,"repeat":"daily","task":"Summarize the news.","time":"08:00","timezone":"UTC"}"#;
+    const TIMER_CHANGE: &[u8] = br#"{"connections":[],"missed":"run_once","private":false,"repeat":"daily","task":"Summarize the news.","time":"08:00","timer":"0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c","timezone":"UTC","version":1}"#;
     const READ: &[u8] = br#"{"mail":"0011"}"#;
 
     fn call(n: u8) -> CallId {
@@ -1211,9 +1221,9 @@ pub(crate) mod tests {
             script(3, Some(mail), Operation::MailSaveDraft, SEND),
             script(4, Some(mail), Operation::MailArchive, READ),
             script(5, Some(mail), Operation::MailOrganize, READ),
-            script(6, None, Operation::FlowRelease, SEND),
-            script(7, None, Operation::TimerCreate, SEND),
-            script(8, None, Operation::TimerChange, SEND),
+            script(6, None, Operation::FlowRelease, RELEASE),
+            script(7, None, Operation::TimerCreate, TIMER),
+            script(8, None, Operation::TimerChange, TIMER_CHANGE),
         ];
         for action in &refused {
             assert_eq!(
@@ -1289,7 +1299,7 @@ pub(crate) mod tests {
             guard.submit_action(&read, at(4)),
             denied(Reason::WrongConnection)
         );
-        let release = submission(1, Some(mail), Operation::FlowRelease, SEND);
+        let release = submission(1, Some(mail), Operation::FlowRelease, RELEASE);
         assert_eq!(
             guard.submit_action(&release, at(4)),
             denied(Reason::WrongConnection)
@@ -1377,8 +1387,8 @@ pub(crate) mod tests {
     fn a_release_is_asked_only_from_a_private_workspace() {
         let dir = TempDir::new();
         let (mut guard, _, _) = ready(&dir, false);
-        let release = submission(1, None, Operation::FlowRelease, br#"{"text":"x"}"#);
-        let timer = submission(2, None, Operation::TimerCreate, br#"{"task":"x"}"#);
+        let release = submission(1, None, Operation::FlowRelease, RELEASE);
+        let timer = submission(2, None, Operation::TimerCreate, TIMER);
         assert_eq!(
             guard.submit_action(&release, at(4)),
             Ok(Verdict::Denied(Reason::OnlyFromPrivate))
