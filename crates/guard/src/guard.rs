@@ -23,11 +23,12 @@ use std::time::Duration;
 
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
+use crate::action::IssuedReceipt;
 use crate::add::PendingName;
 use crate::commit;
 use crate::connection::{self, Change, PendingConnection};
 use crate::db::{Db, DbError};
-use crate::ids::{DeviceId, InstanceId, Nonce};
+use crate::ids::{DeviceId, InstanceId, Nonce, ReceiptId};
 use crate::key::{DeviceKey, SIGNATURE_LEN};
 use crate::log::{self, Entry, Signed};
 use crate::message::Action;
@@ -127,6 +128,9 @@ pub enum Denied {
     WrongConnectionState,
     /// The configuration named is not the connection's.
     ChangedConfig,
+    /// The receipt was never issued, was used, has expired, was voided by a
+    /// restart, or is for another read.
+    BadReceipt,
     /// The decision took effect, but what it deleted may still be readable
     /// in the database's log file. Clearing has to be tried again; nothing
     /// may be shown as cleared before that.
@@ -170,6 +174,7 @@ impl core::fmt::Display for Denied {
             Self::DeletedConnection => "connection is deleted",
             Self::WrongConnectionState => "connection is not in the required state",
             Self::ChangedConfig => "not the connection's configuration",
+            Self::BadReceipt => "receipt is not valid for this read",
             Self::NotCleared => "done, but deleted content is not yet cleared",
             Self::NoEntropy => "no random bytes",
             Self::Storage => "the database refused",
@@ -214,6 +219,9 @@ pub struct Settings {
     pub nonce_lifetime: Duration,
     /// How long a pairing link may be used.
     pub pairing_lifetime: Duration,
+    /// How long a receipt for a read can be used. It only has to cover the
+    /// hop between two host services; the value comes from measuring that.
+    pub receipt_lifetime: Duration,
     /// The console's origin, as configured on the host. It is part of what a
     /// pairing proves.
     pub console_origin: String,
@@ -229,6 +237,7 @@ pub struct Guard<E: Entropy> {
     pub(crate) pairing: Option<crate::pairing::Open>,
     pub(crate) pending_names: HashMap<Nonce, PendingName>,
     pub(crate) pending_connections: HashMap<Nonce, PendingConnection>,
+    pub(crate) receipts: HashMap<ReceiptId, IssuedReceipt>,
 }
 
 impl<E: Entropy> Guard<E> {
@@ -244,6 +253,7 @@ impl<E: Entropy> Guard<E> {
             pairing: None,
             pending_names: HashMap::new(),
             pending_connections: HashMap::new(),
+            receipts: HashMap::new(),
         };
         // A restart leaves every unfinished switch unfinished.
         guard.discard_confirmations().map_err(|_| DbError::Sqlite)?;
@@ -714,6 +724,7 @@ pub(crate) mod tests {
         Settings {
             nonce_lifetime: LIFE,
             pairing_lifetime: PAIRING_LIFE,
+            receipt_lifetime: RECEIPT_LIFE,
             console_origin: ORIGIN.to_owned(),
         }
     }
@@ -753,6 +764,7 @@ pub(crate) mod tests {
 
     pub(crate) const LIFE: Duration = Duration::from_secs(120);
     pub(crate) const PAIRING_LIFE: Duration = Duration::from_secs(600);
+    pub(crate) const RECEIPT_LIFE: Duration = Duration::from_secs(30);
 
     pub(crate) fn at(seconds: u64) -> Now {
         Now {

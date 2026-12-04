@@ -144,27 +144,51 @@ fn is_text(value: &Value) -> bool {
     }
 }
 
+/// Decodes the one canonical writing of a flat object: its members are
+/// text, integers, booleans or lists of text. `None` for anything else.
+pub(crate) fn flat_object(bytes: &[u8]) -> Option<Value> {
+    let value = decode(bytes, SETTINGS_DEPTH).ok()?;
+    let Value::Object(members) = &value else {
+        return None;
+    };
+    for member in members.values() {
+        let accepted = match member {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) => true,
+            Value::Array(items) => items.iter().all(is_text),
+            Value::Object(_) => false,
+        };
+        if !accepted {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+/// The kind of a connection that is enabled; `None` if there is no such
+/// connection or it isn't enabled.
+pub(crate) fn enabled_kind(
+    conn: &rusqlite::Connection,
+    id: ConnectionId,
+) -> Result<Option<Kind>, Denied> {
+    let Some(connection) = load(conn, id)? else {
+        return Ok(None);
+    };
+    Ok(match connection.state {
+        ConnectionState::Enabled => Some(connection.kind),
+        ConnectionState::AwaitingSecret
+        | ConnectionState::Unverified
+        | ConnectionState::Disabled
+        | ConnectionState::Deleted => None,
+    })
+}
+
 impl Config {
     /// Checks settings as they arrived. `None` unless they are the one
     /// canonical writing of an accepted object.
     pub fn parse(kind: Kind, settings: &[u8]) -> Option<Self> {
-        let value = decode(settings, SETTINGS_DEPTH).ok()?;
-        let Value::Object(members) = &value else {
-            return None;
-        };
-        for member in members.values() {
-            let accepted = match member {
-                Value::Bool(_) | Value::Int(_) | Value::Str(_) => true,
-                Value::Array(items) => items.iter().all(is_text),
-                Value::Object(_) => false,
-            };
-            if !accepted {
-                return None;
-            }
-        }
         Some(Self {
             kind,
-            settings: value,
+            settings: flat_object(settings)?,
         })
     }
 
@@ -645,7 +669,7 @@ impl<E: Entropy> Guard<E> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::db::tests::TempDir;
     use crate::guard::tests::{Counter, LIFE, at, guard_in, reopen};
@@ -656,7 +680,7 @@ mod tests {
         br#"{"account":"someone@example.com","host":"imap.example.com","port":993,"security":"tls"}"#;
 
     /// A guard with one paired device.
-    fn paired(dir: &TempDir) -> (Guard<Counter>, TestDevice) {
+    pub(crate) fn paired(dir: &TempDir) -> (Guard<Counter>, TestDevice) {
         let mut guard = guard_in(dir, 1);
         let device = TestDevice::new(1);
         guard
@@ -666,7 +690,7 @@ mod tests {
     }
 
     /// Creates a connection, honestly, and returns its identifier.
-    fn create(
+    pub(crate) fn create(
         guard: &mut Guard<Counter>,
         device: &TestDevice,
         kind: Kind,
@@ -687,7 +711,10 @@ mod tests {
     }
 
     /// Creates a connection and takes it through secret and test.
-    fn enabled(guard: &mut Guard<Counter>, device: &TestDevice) -> (ConnectionId, [u8; 32]) {
+    pub(crate) fn enabled(
+        guard: &mut Guard<Counter>,
+        device: &TestDevice,
+    ) -> (ConnectionId, [u8; 32]) {
         let id = create(guard, device, Kind::Mail, MAIL);
         let hash = guard.connection(id).unwrap().unwrap().config_hash.unwrap();
         guard.secret_stored(id, hash, at(2)).unwrap();
@@ -704,7 +731,7 @@ mod tests {
     }
 
     /// Requests a nonce, signs, and submits.
-    fn sign_and_act(
+    pub(crate) fn sign_and_act(
         guard: &mut Guard<Counter>,
         device: &TestDevice,
         action: Action,

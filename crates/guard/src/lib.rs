@@ -21,15 +21,19 @@
 //! - `workspace`: workspaces, their starts, and the one-way move from open
 //!   to private;
 //! - `connection`: connections, their states, and creating, enabling,
-//!   disabling and deleting one with a device's signature.
+//!   disabling and deleting one with a device's signature;
+//! - `action`: the table of operations, an action's fingerprint, the
+//!   verdict on a submitted action, receipts for reads, and cards that are
+//!   created but can't yet be decided.
 //!
-//! Not here yet: actions and verdicts, approval cards and manifests,
-//! grants, sign-in, changing a connection or entering its secret, the rest of the activity log (content, retention, the file), the
+//! Not here yet: what a card shows (the manifest) and deciding it, external
+//! operations, attachments, grants, sign-in, changing a connection or entering its secret, the rest of the activity log (content, retention, the file), the
 //! small separate store for pausing when the disk is full, and any interface
 //! to other services.
 
 #![forbid(unsafe_code)]
 
+pub mod action;
 pub mod add;
 pub mod commit;
 pub mod connection;

@@ -37,7 +37,7 @@ use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tovrel_manifest::{Int, Key, Value, decode, encode};
 
-use crate::ids::{ConnectionId, DeviceId, StartId, SwitchId, WorkspaceId};
+use crate::ids::{ActionId, CardId, ConnectionId, DeviceId, StartId, SwitchId, WorkspaceId};
 use crate::workspace::{Origin, State};
 
 /// The chain value before the first record.
@@ -178,6 +178,22 @@ pub enum Entry {
         /// The connection.
         connection: ConnectionId,
     },
+    /// An action needs a person's decision: a card was created.
+    CardCreated {
+        /// The workspace that asked.
+        workspace: WorkspaceId,
+        /// The action.
+        action: ActionId,
+        /// The card.
+        card: CardId,
+        /// The operation's fixed name.
+        operation: &'static str,
+    },
+    /// A pending card was withdrawn. It can no longer be approved.
+    CardWithdrawn {
+        /// The card.
+        card: CardId,
+    },
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -286,6 +302,22 @@ fn record_bytes(seq: u64, prev: &[u8; 32], at: i64, entry: &Entry) -> Option<Vec
         Entry::ConnectionSecretDeleted { connection } => {
             put("connection", Value::Str(connection.to_string()))?;
             ("connection-secret-deleted", None)
+        }
+        Entry::CardCreated {
+            workspace,
+            action,
+            card,
+            operation,
+        } => {
+            put("workspace", Value::Str(workspace.to_string()))?;
+            put("action", Value::Str(action.to_string()))?;
+            put("card", Value::Str(card.to_string()))?;
+            put("operation", Value::Str((*operation).to_owned()))?;
+            ("card-created", None)
+        }
+        Entry::CardWithdrawn { card } => {
+            put("card", Value::Str(card.to_string()))?;
+            ("card-withdrawn", None)
         }
     };
     put("kind", Value::Str(kind.to_owned()))?;

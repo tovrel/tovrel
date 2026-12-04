@@ -112,6 +112,27 @@ id_type!(
     ConnectionId,
     16
 );
+id_type!(
+    /// Identifies an action: one thing an agent asked to have done.
+    ActionId,
+    16
+);
+id_type!(
+    /// Identifies one tool call. The host makes it; within a workspace it
+    /// is not repeated.
+    CallId,
+    16
+);
+id_type!(
+    /// Identifies an approval card.
+    CardId,
+    16
+);
+id_type!(
+    /// Identifies a receipt for one read.
+    ReceiptId,
+    16
+);
 
 impl DeviceId {
     /// The identifier of the device with this public key.

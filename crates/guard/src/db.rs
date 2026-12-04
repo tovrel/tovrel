@@ -143,6 +143,45 @@ BEGIN
     SELECT RAISE(ABORT, 'a deleted connection does not come back');
 END;
 
+-- Actions the guard had to ask a person about. Reads are not kept here.
+CREATE TABLE actions (
+    id          BLOB PRIMARY KEY CHECK (length(id) = 16),
+    workspace   BLOB NOT NULL REFERENCES workspaces (id),
+    -- The host's number for the tool call. Not repeated in a workspace.
+    call        BLOB NOT NULL CHECK (length(call) = 16),
+    connection  BLOB REFERENCES connections (id),
+    operation   TEXT NOT NULL,
+    -- 0 a tool call of the model, 1 a program in the workspace.
+    source      INTEGER NOT NULL CHECK (source IN (0, 1)),
+    -- The parameters, as canonical bytes, and the fingerprint computed from
+    -- them. The fingerprint is not salted. Both are deleted with the
+    -- workspace.
+    params      BLOB,
+    fingerprint BLOB CHECK (fingerprint IS NULL OR length(fingerprint) = 32),
+    created_at  INTEGER NOT NULL,
+    UNIQUE (workspace, call),
+    CHECK ((params IS NULL) = (fingerprint IS NULL))
+) STRICT;
+
+-- Approval cards. One card asks about one action.
+CREATE TABLE cards (
+    id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+    action     BLOB NOT NULL UNIQUE REFERENCES actions (id),
+    -- 0 pending, 1 approved, 2 rejected, 3 withdrawn.
+    state      INTEGER NOT NULL CHECK (state BETWEEN 0 AND 3),
+    created_at INTEGER NOT NULL,
+    closed_at  INTEGER,
+    CHECK ((state = 0) = (closed_at IS NULL))
+) STRICT;
+
+-- Every state but pending is final.
+CREATE TRIGGER card_is_decided_once
+BEFORE UPDATE OF state ON cards
+WHEN OLD.state <> 0
+BEGIN
+    SELECT RAISE(ABORT, 'a card that is no longer pending does not change');
+END;
+
 -- The activity log. Records are only ever added. `record` is the canonical
 -- bytes of one record, `chain` their SHA-256.
 CREATE TABLE log (

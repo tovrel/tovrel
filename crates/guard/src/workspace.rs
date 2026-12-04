@@ -269,7 +269,20 @@ fn live(conn: &Connection, id: WorkspaceId) -> Result<Row, Denied> {
     }
 }
 
-fn paused(conn: &Connection) -> Result<bool, Denied> {
+/// A workspace that exists, is not deleted, and is running under `start`.
+pub(crate) fn current(
+    conn: &Connection,
+    id: WorkspaceId,
+    start: StartId,
+) -> Result<Workspace, Denied> {
+    let row = live(conn, id)?;
+    if row.workspace.start != Some(start) {
+        return Err(Denied::WrongStart);
+    }
+    Ok(row.workspace)
+}
+
+pub(crate) fn paused(conn: &Connection) -> Result<bool, Denied> {
     let count: i64 = conn.query_row(
         "SELECT count(*) FROM pauses WHERE lifted_at IS NULL",
         [],
@@ -439,12 +452,20 @@ impl<E: Entropy> Guard<E> {
             "UPDATE workspaces SET deleted_at = ?1 WHERE id = ?2",
             rusqlite::params![now.unix_seconds, workspace.as_bytes().as_slice()],
         )?;
+        // Its pending cards are withdrawn, and what its actions held is
+        // deleted, in the same step.
+        crate::action::clear_workspace(&tx, workspace, now)?;
         log::append(
             &tx,
             now.unix_seconds,
             &Entry::WorkspaceDeleted { workspace },
         )?;
         tx.commit()?;
+        self.receipts
+            .retain(|_, receipt| receipt.workspace != workspace);
+        if !self.db.truncate_log() {
+            return Err(Denied::NotCleared);
+        }
         Ok(())
     }
 
