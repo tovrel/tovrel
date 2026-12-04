@@ -171,6 +171,15 @@ CREATE TABLE cards (
     state      INTEGER NOT NULL CHECK (state BETWEEN 0 AND 3),
     created_at INTEGER NOT NULL,
     closed_at  INTEGER,
+    -- The card's own single-use number. It is in the manifest and in the
+    -- bytes a device signs to decide the card.
+    nonce         BLOB NOT NULL CHECK (length(nonce) = 16),
+    -- What the user is shown, as canonical bytes, with a salt of its own
+    -- inside. Deleted with the workspace.
+    manifest      BLOB,
+    -- SHA-256 of the manifest: what a device signs. It stays; the salt in
+    -- the manifest keeps it from being used to test guesses.
+    manifest_hash BLOB NOT NULL CHECK (length(manifest_hash) = 32),
     CHECK ((state = 0) = (closed_at IS NULL))
 ) STRICT;
 
@@ -180,6 +189,27 @@ BEFORE UPDATE OF state ON cards
 WHEN OLD.state <> 0
 BEGIN
     SELECT RAISE(ABORT, 'a card that is no longer pending does not change');
+END;
+
+-- External operations: approved actions, each carried out at most once.
+CREATE TABLE externals (
+    id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+    action     BLOB NOT NULL REFERENCES actions (id),
+    -- The card whose approval it rests on. One approval, one operation.
+    card       BLOB NOT NULL UNIQUE REFERENCES cards (id),
+    -- 0 waiting to start, 5 void (never started). The states between are
+    -- for starting and results, which don't exist yet.
+    state      INTEGER NOT NULL CHECK (state IN (0, 5)),
+    created_at INTEGER NOT NULL,
+    closed_at  INTEGER,
+    CHECK ((state = 0) = (closed_at IS NULL))
+) STRICT;
+
+CREATE TRIGGER void_external_stays_void
+BEFORE UPDATE OF state ON externals
+WHEN OLD.state <> 0
+BEGIN
+    SELECT RAISE(ABORT, 'an external operation that is over does not change');
 END;
 
 -- The activity log. Records are only ever added. `record` is the canonical

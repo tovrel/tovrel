@@ -52,11 +52,14 @@ not instructions for the Tovrel agent itself.
   compiled-in table of operations and answers a submitted action: a read
   from a private workspace gets a single-use receipt, an open workspace is
   told to become private first, and anything else from the model becomes a
-  pending card (a program in the workspace can't make one). Nothing can
-  approve a card yet, and the parameters of an operation are only checked
-  for being a flat canonical object. It has no interface to other services
-  yet, and no card manifests, decisions, external operations, attachments,
-  grants or sign-in. The log has no deletable content, retention or file
+  pending card (a program in the workspace can't make one). A card has a
+  manifest built from the submitted parameters; a device approves or rejects
+  it by signing the manifest's hash under the card's own nonce, and an
+  approved mail action becomes one external operation waiting to start.
+  Nothing starts an external operation yet, a release or a scheduled task
+  can't be approved yet, and the parameters of an operation are only
+  checked for being a flat canonical object. It has no interface to other
+  services yet, and no attachments, grants or sign-in. The log has no deletable content, retention or file
   yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
   `p256`, as agreed with the maintainer; any further dependency there needs
   agreement first. It gets random bytes through a trait, so its tests are

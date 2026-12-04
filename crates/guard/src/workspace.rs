@@ -282,6 +282,11 @@ pub(crate) fn current(
     Ok(row.workspace)
 }
 
+/// The state of a workspace that exists and is not deleted.
+pub(crate) fn live_state(conn: &Connection, id: WorkspaceId) -> Result<State, Denied> {
+    Ok(live(conn, id)?.workspace.state)
+}
+
 pub(crate) fn paused(conn: &Connection) -> Result<bool, Denied> {
     let count: i64 = conn.query_row(
         "SELECT count(*) FROM pauses WHERE lifted_at IS NULL",

@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use tovrel_brand::PRODUCT_ID;
 use tovrel_manifest::{Int, Key, Value, encode};
 
-use crate::ids::{ConnectionId, DeviceId, InstanceId, Nonce};
+use crate::ids::{CardId, ConnectionId, DeviceId, InstanceId, Nonce};
 
 fn hex(bytes: &[u8]) -> String {
     use core::fmt::Write as _;
@@ -154,6 +154,41 @@ impl Action {
         message.insert(Key::new("body")?, self.body()?);
         Some(encode(&Value::Object(message)))
     }
+}
+
+/// The bytes a device signs to approve or to reject a card.
+///
+/// Approving and rejecting are two purposes. The body names the card, the
+/// SHA-256 of the manifest the user was shown, and the decision. The nonce
+/// is the card's own, from the manifest, not one requested for the
+/// occasion: a card is decided once, and that uses the number up.
+pub fn card_decision_bytes(
+    approve: bool,
+    card: CardId,
+    manifest_hash: &[u8; 32],
+    instance: InstanceId,
+    device: DeviceId,
+    nonce: Nonce,
+) -> Option<Vec<u8>> {
+    let (name, decision) = if approve {
+        ("card-approve", "approve")
+    } else {
+        ("card-reject", "reject")
+    };
+    let mut body = BTreeMap::new();
+    body.insert(Key::new("card")?, Value::Str(card.to_string()));
+    body.insert(Key::new("manifest_sha256")?, Value::Str(hex(manifest_hash)));
+    body.insert(Key::new("decision")?, Value::Str(decision.to_owned()));
+    let mut message = BTreeMap::new();
+    message.insert(
+        Key::new("purpose")?,
+        Value::Str(format!("{PRODUCT_ID}/{name}/v1")),
+    );
+    message.insert(Key::new("instance")?, Value::Str(instance.to_string()));
+    message.insert(Key::new("device")?, Value::Str(device.to_string()));
+    message.insert(Key::new("nonce")?, Value::Str(nonce.to_string()));
+    message.insert(Key::new("body")?, Value::Object(body));
+    Some(encode(&Value::Object(message)))
 }
 
 #[cfg(test)]

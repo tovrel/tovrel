@@ -133,6 +133,12 @@ id_type!(
     ReceiptId,
     16
 );
+id_type!(
+    /// Identifies an external operation: one approved action, to be carried
+    /// out at most once.
+    ExternalId,
+    16
+);
 
 impl DeviceId {
     /// The identifier of the device with this public key.

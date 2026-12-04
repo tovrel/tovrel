@@ -23,11 +23,12 @@
 //! - `connection`: connections, their states, and creating, enabling,
 //!   disabling and deleting one with a device's signature;
 //! - `action`: the table of operations, an action's fingerprint, the
-//!   verdict on a submitted action, receipts for reads, and cards that are
-//!   created but can't yet be decided.
+//!   verdict on a submitted action, and receipts for reads;
+//! - `card`: what a card shows (its manifest), and approving or rejecting
+//!   one with a device's signature.
 //!
-//! Not here yet: what a card shows (the manifest) and deciding it, external
-//! operations, attachments, grants, sign-in, changing a connection or entering its secret, the rest of the activity log (content, retention, the file), the
+//! Not here yet: starting an external operation and its result, approving
+//! a release or a scheduled task, attachments, grants, sign-in, changing a connection or entering its secret, the rest of the activity log (content, retention, the file), the
 //! small separate store for pausing when the disk is full, and any interface
 //! to other services.
 
@@ -35,6 +36,7 @@
 
 pub mod action;
 pub mod add;
+pub mod card;
 pub mod commit;
 pub mod connection;
 pub mod db;

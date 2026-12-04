@@ -54,7 +54,7 @@ use tovrel_manifest::{Value, encode};
 
 use crate::connection::{self, Kind};
 use crate::guard::{Denied, Entropy, Guard, Now};
-use crate::ids::{ActionId, CallId, CardId, ConnectionId, ReceiptId, StartId, WorkspaceId};
+use crate::ids::{ActionId, CallId, CardId, ConnectionId, Nonce, ReceiptId, StartId, WorkspaceId};
 use crate::log::{self, Entry};
 use crate::workspace::{self, State};
 
@@ -307,7 +307,7 @@ pub enum CardState {
 }
 
 impl CardState {
-    fn code(self) -> i64 {
+    pub(crate) fn code(self) -> i64 {
         match self {
             Self::Pending => 0,
             Self::Approved => 1,
@@ -316,7 +316,7 @@ impl CardState {
         }
     }
 
-    fn from_code(code: i64) -> Option<Self> {
+    pub(crate) fn from_code(code: i64) -> Option<Self> {
         match code {
             0 => Some(Self::Pending),
             1 => Some(Self::Approved),
@@ -427,7 +427,7 @@ pub struct Card {
     pub state: CardState,
 }
 
-fn id16(bytes: Vec<u8>) -> Result<[u8; 16], Denied> {
+pub(crate) fn id16(bytes: Vec<u8>) -> Result<[u8; 16], Denied> {
     <[u8; 16]>::try_from(bytes).map_err(|_| Denied::Storage)
 }
 
@@ -483,6 +483,17 @@ pub(crate) fn clear_workspace(
         let card = CardId::from_bytes(id16(card)?);
         log::append(conn, now.unix_seconds, &Entry::CardWithdrawn { card })?;
     }
+    // Approved but not started: it will not start.
+    conn.execute(
+        "UPDATE externals SET state = 5, closed_at = ?1 WHERE state = 0 \
+         AND action IN (SELECT id FROM actions WHERE workspace = ?2)",
+        rusqlite::params![now.unix_seconds, workspace.as_bytes().as_slice()],
+    )?;
+    conn.execute(
+        "UPDATE cards SET manifest = NULL \
+         WHERE action IN (SELECT id FROM actions WHERE workspace = ?1)",
+        [workspace.as_bytes().as_slice()],
+    )?;
     conn.execute(
         "UPDATE actions SET params = NULL, fingerprint = NULL WHERE workspace = ?1",
         [workspace.as_bytes().as_slice()],
@@ -667,13 +678,37 @@ impl<E: Entropy> Guard<E> {
                 now.unix_seconds
             ],
         )?;
+        let mut nonce = [0u8; 16];
+        let mut salt = [0u8; 32];
+        if !self.entropy.fill(&mut nonce) || !self.entropy.fill(&mut salt) {
+            return Err(Denied::NoEntropy);
+        }
+        let manifest = crate::card::manifest(&crate::card::Shown {
+            instance: self.instance,
+            card,
+            nonce: Nonce::from_bytes(nonce),
+            salt,
+            created_at: now.unix_seconds,
+            workspace,
+            state,
+            connection,
+            operation,
+            fingerprint: print,
+            params,
+        })
+        .ok_or(Denied::Unencodable)?;
+        let manifest_hash: [u8; 32] = Sha256::digest(&manifest).into();
         tx.execute(
-            "INSERT INTO cards (id, action, state, created_at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO cards (id, action, state, created_at, nonce, manifest, manifest_hash) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![
                 card.as_bytes().as_slice(),
                 action.as_bytes().as_slice(),
                 CardState::Pending.code(),
-                now.unix_seconds
+                now.unix_seconds,
+                nonce.as_slice(),
+                manifest,
+                manifest_hash.as_slice()
             ],
         )?;
         log::append(
@@ -780,7 +815,7 @@ impl<E: Entropy> Guard<E> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::connection::tests::{enabled, paired, sign_and_act};
     use crate::db::tests::TempDir;
@@ -789,9 +824,9 @@ mod tests {
     use crate::message::Action;
     use crate::workspace::{Origin, Party};
 
-    const WS: WorkspaceId = WorkspaceId::from_bytes([1; 16]);
-    const ST: StartId = StartId::from_bytes([1; 16]);
-    const SEND: &[u8] = br#"{"body":"Hello.","subject":"Hi","to":["a@example.com"]}"#;
+    pub(crate) const WS: WorkspaceId = WorkspaceId::from_bytes([1; 16]);
+    pub(crate) const ST: StartId = StartId::from_bytes([1; 16]);
+    pub(crate) const SEND: &[u8] = br#"{"body":"Hello.","subject":"Hi","to":["a@example.com"]}"#;
     const READ: &[u8] = br#"{"mail":"0011"}"#;
 
     fn call(n: u8) -> CallId {
@@ -800,7 +835,10 @@ mod tests {
 
     /// A guard with one device, one enabled mail connection, and workspace
     /// `WS` running under `ST`.
-    fn ready(dir: &TempDir, private: bool) -> (Guard<Counter>, TestDevice, ConnectionId) {
+    pub(crate) fn ready(
+        dir: &TempDir,
+        private: bool,
+    ) -> (Guard<Counter>, TestDevice, ConnectionId) {
         let (mut guard, device) = paired(dir);
         let (mail, _) = enabled(&mut guard, &device);
         guard
@@ -810,7 +848,7 @@ mod tests {
         (guard, device, mail)
     }
 
-    fn submission(
+    pub(crate) fn submission(
         n: u8,
         connection: Option<ConnectionId>,
         operation: Operation,
@@ -827,7 +865,7 @@ mod tests {
         }
     }
 
-    fn card_in(verdict: Verdict) -> CardId {
+    pub(crate) fn card_in(verdict: Verdict) -> CardId {
         match verdict {
             Verdict::Ask { card, .. } => card,
             Verdict::Read(_) | Verdict::NeedsPrivate | Verdict::Denied(_) => {

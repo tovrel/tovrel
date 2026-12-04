@@ -128,6 +128,12 @@ pub enum Denied {
     WrongConnectionState,
     /// The configuration named is not the connection's.
     ChangedConfig,
+    /// No card has this identifier.
+    UnknownCard,
+    /// The card is no longer pending: it was decided or withdrawn.
+    CardClosed,
+    /// Approving this kind of card isn't built yet. It can be rejected.
+    CannotApproveYet,
     /// The receipt was never issued, was used, has expired, was voided by a
     /// restart, or is for another read.
     BadReceipt,
@@ -174,6 +180,9 @@ impl core::fmt::Display for Denied {
             Self::DeletedConnection => "connection is deleted",
             Self::WrongConnectionState => "connection is not in the required state",
             Self::ChangedConfig => "not the connection's configuration",
+            Self::UnknownCard => "unknown card",
+            Self::CardClosed => "card is no longer pending",
+            Self::CannotApproveYet => "this kind of card can't be approved yet",
             Self::BadReceipt => "receipt is not valid for this read",
             Self::NotCleared => "done, but deleted content is not yet cleared",
             Self::NoEntropy => "no random bytes",

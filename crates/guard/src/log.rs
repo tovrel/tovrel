@@ -37,7 +37,9 @@ use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tovrel_manifest::{Int, Key, Value, decode, encode};
 
-use crate::ids::{ActionId, CardId, ConnectionId, DeviceId, StartId, SwitchId, WorkspaceId};
+use crate::ids::{
+    ActionId, CardId, ConnectionId, DeviceId, ExternalId, StartId, SwitchId, WorkspaceId,
+};
 use crate::workspace::{Origin, State};
 
 /// The chain value before the first record.
@@ -194,6 +196,22 @@ pub enum Entry {
         /// The card.
         card: CardId,
     },
+    /// A card was approved, and an external operation now waits to start.
+    CardApproved {
+        /// The card.
+        card: CardId,
+        /// The external operation.
+        external: ExternalId,
+        /// The agreement of the device that approved.
+        signed: Signed,
+    },
+    /// A card was rejected.
+    CardRejected {
+        /// The card.
+        card: CardId,
+        /// The decision of the device that rejected.
+        signed: Signed,
+    },
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -318,6 +336,19 @@ fn record_bytes(seq: u64, prev: &[u8; 32], at: i64, entry: &Entry) -> Option<Vec
         Entry::CardWithdrawn { card } => {
             put("card", Value::Str(card.to_string()))?;
             ("card-withdrawn", None)
+        }
+        Entry::CardApproved {
+            card,
+            external,
+            signed,
+        } => {
+            put("card", Value::Str(card.to_string()))?;
+            put("external", Value::Str(external.to_string()))?;
+            ("card-approved", Some(signed))
+        }
+        Entry::CardRejected { card, signed } => {
+            put("card", Value::Str(card.to_string()))?;
+            ("card-rejected", Some(signed))
         }
     };
     put("kind", Value::Str(kind.to_owned()))?;
