@@ -427,10 +427,25 @@ pub fn decode(bytes: &[u8]) -> Result<Request, DecodeError> {
     Ok(request)
 }
 
+/// What the launcher knows about one start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartState {
+    /// Its directories were prepared; it was not started.
+    Prepared,
+    /// It started and passed the launcher's checks.
+    Started,
+    /// It was stopped, and the kernel showed no process left.
+    Stopped,
+    /// It failed to start.
+    Failed,
+    /// A stop was sent and could not be confirmed.
+    StopUnconfirmed,
+}
+
 /// The launcher's reply.
 ///
-/// Only the outcomes that exist so far. Replies that carry data (query, list)
-/// will get their own fixed layout when those operations are implemented.
+/// Every reply is one fixed frame. A [`Response::List`] frame is followed by
+/// as many 16-byte workspace identifiers as it announces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Response {
     /// The request was carried out.
@@ -450,6 +465,20 @@ pub enum Response {
     /// A stop was sent, but the kernel still showed processes when the wait
     /// ended. The workspace must be treated as possibly running.
     Unconfirmed,
+    /// The answer to a query about one start.
+    Status {
+        /// What the launcher recorded.
+        state: StartState,
+        /// Whether the kernel shows a process in the start's cgroup right
+        /// now. This, not `state`, says whether something is running.
+        running: bool,
+    },
+    /// The answer to a list request: how many workspaces have a process
+    /// right now. Their identifiers follow the frame.
+    List {
+        /// The number of identifiers that follow.
+        count: u16,
+    },
 }
 
 const CODE_DONE: u8 = 0;
@@ -459,34 +488,68 @@ const CODE_FORBIDDEN: u8 = 3;
 const CODE_REFUSED: u8 = 4;
 const CODE_FAILED: u8 = 5;
 const CODE_UNCONFIRMED: u8 = 6;
+const CODE_STATUS: u8 = 7;
+const CODE_LIST: u8 = 8;
+
+const STATES: [(u8, StartState); 5] = [
+    (1, StartState::Prepared),
+    (2, StartState::Started),
+    (3, StartState::Stopped),
+    (4, StartState::Failed),
+    (5, StartState::StopUnconfirmed),
+];
 
 impl Response {
     /// The one valid encoding of this reply.
     pub fn encode(&self) -> [u8; RESPONSE_LEN] {
-        let code = match self {
-            Self::Done => CODE_DONE,
-            Self::Malformed => CODE_MALFORMED,
-            Self::Unsupported => CODE_UNSUPPORTED,
-            Self::Forbidden => CODE_FORBIDDEN,
-            Self::Refused => CODE_REFUSED,
-            Self::Failed => CODE_FAILED,
-            Self::Unconfirmed => CODE_UNCONFIRMED,
+        let (code, a, b) = match *self {
+            Self::Done => (CODE_DONE, 0, 0),
+            Self::Malformed => (CODE_MALFORMED, 0, 0),
+            Self::Unsupported => (CODE_UNSUPPORTED, 0, 0),
+            Self::Forbidden => (CODE_FORBIDDEN, 0, 0),
+            Self::Refused => (CODE_REFUSED, 0, 0),
+            Self::Failed => (CODE_FAILED, 0, 0),
+            Self::Unconfirmed => (CODE_UNCONFIRMED, 0, 0),
+            Self::Status { state, running } => {
+                let byte = STATES
+                    .iter()
+                    .find(|(_, known)| *known == state)
+                    .map_or(0, |(byte, _)| *byte);
+                (CODE_STATUS, byte, u8::from(running))
+            }
+            Self::List { count } => {
+                let [high, low] = count.to_be_bytes();
+                (CODE_LIST, high, low)
+            }
         };
-        fill(RESPONSE_MAGIC.into_iter().chain([code]))
+        fill(RESPONSE_MAGIC.into_iter().chain([code, a, b]))
     }
 
     /// Decodes a reply. Anything unexpected is `None`, and the caller must
     /// treat that as a failure, never as success.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let frame = <[u8; RESPONSE_LEN]>::try_from(bytes).ok()?;
-        let response = match frame {
-            [b'L', b'R', b'S', b'1', CODE_DONE, 0, 0, 0] => Self::Done,
-            [b'L', b'R', b'S', b'1', CODE_MALFORMED, 0, 0, 0] => Self::Malformed,
-            [b'L', b'R', b'S', b'1', CODE_UNSUPPORTED, 0, 0, 0] => Self::Unsupported,
-            [b'L', b'R', b'S', b'1', CODE_FORBIDDEN, 0, 0, 0] => Self::Forbidden,
-            [b'L', b'R', b'S', b'1', CODE_REFUSED, 0, 0, 0] => Self::Refused,
-            [b'L', b'R', b'S', b'1', CODE_FAILED, 0, 0, 0] => Self::Failed,
-            [b'L', b'R', b'S', b'1', CODE_UNCONFIRMED, 0, 0, 0] => Self::Unconfirmed,
+        let [b'L', b'R', b'S', b'1', code, a, b, 0] = frame else {
+            return None;
+        };
+        let response = match (code, a, b) {
+            (CODE_DONE, 0, 0) => Self::Done,
+            (CODE_MALFORMED, 0, 0) => Self::Malformed,
+            (CODE_UNSUPPORTED, 0, 0) => Self::Unsupported,
+            (CODE_FORBIDDEN, 0, 0) => Self::Forbidden,
+            (CODE_REFUSED, 0, 0) => Self::Refused,
+            (CODE_FAILED, 0, 0) => Self::Failed,
+            (CODE_UNCONFIRMED, 0, 0) => Self::Unconfirmed,
+            (CODE_STATUS, state, running @ (0 | 1)) => Self::Status {
+                state: STATES
+                    .iter()
+                    .find(|(byte, _)| *byte == state)
+                    .map(|(_, state)| *state)?,
+                running: running == 1,
+            },
+            (CODE_LIST, high, low) => Self::List {
+                count: u16::from_be_bytes([high, low]),
+            },
             _ => return None,
         };
         Some(response)
@@ -515,6 +578,49 @@ pub fn send(
     stream.read_exact(&mut reply)?;
     Response::decode(&reply)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "unreadable reply"))
+}
+
+/// Asks the launcher which workspaces have a process right now.
+///
+/// Any reply other than a list is returned as the error value, so that a
+/// refusal can't be mistaken for "nothing is running".
+#[cfg(unix)]
+pub fn list(
+    socket: &std::path::Path,
+    timeout: core::time::Duration,
+) -> std::io::Result<Result<Vec<WorkspaceId>, Response>> {
+    use std::io::{Read, Write};
+
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(&Request::List.encode())?;
+    let mut reply = [0u8; RESPONSE_LEN];
+    stream.read_exact(&mut reply)?;
+    let unreadable = || std::io::Error::new(std::io::ErrorKind::InvalidData, "unreadable reply");
+    let count = match Response::decode(&reply).ok_or_else(unreadable)? {
+        Response::List { count } => count,
+        other @ (Response::Done
+        | Response::Malformed
+        | Response::Unsupported
+        | Response::Forbidden
+        | Response::Refused
+        | Response::Failed
+        | Response::Unconfirmed
+        | Response::Status { .. }) => return Ok(Err(other)),
+    };
+    let mut workspaces = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let mut id = [0u8; 16];
+        stream.read_exact(&mut id)?;
+        workspaces.push(WorkspaceId::from_bytes(id));
+    }
+    // Nothing may follow the announced identifiers.
+    let mut extra = [0u8; 1];
+    match stream.read(&mut extra)? {
+        0 => Ok(Ok(workspaces)),
+        _ => Err(unreadable()),
+    }
 }
 
 #[cfg(test)]
@@ -812,7 +918,7 @@ mod tests {
 
     #[test]
     fn responses_round_trip_and_reject_everything_else() {
-        let all = [
+        let plain = [
             Response::Done,
             Response::Malformed,
             Response::Unsupported,
@@ -821,17 +927,71 @@ mod tests {
             Response::Failed,
             Response::Unconfirmed,
         ];
-        for (index, response) in all.into_iter().enumerate() {
+        for (index, response) in plain.into_iter().enumerate() {
             assert_eq!(Response::decode(&response.encode()), Some(response));
             // Every reply has its own code; only the first one means success.
             assert_eq!(response.encode()[4], index as u8);
-        }
-        for code in all.len() as u8..=u8::MAX {
-            let mut frame = Response::Done.encode();
-            frame[4] = code;
-            assert_eq!(Response::decode(&frame), None);
+            assert_eq!(response.encode()[5..], [0, 0, 0]);
         }
         assert_eq!(Response::Done.encode(), *b"LRS1\0\0\0\0");
+
+        let mut with_data = vec![
+            Response::List { count: 0 },
+            Response::List { count: 1 },
+            Response::List { count: 0x1234 },
+            Response::List { count: u16::MAX },
+        ];
+        for (_, state) in STATES {
+            for running in [false, true] {
+                with_data.push(Response::Status { state, running });
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for response in with_data {
+            assert_eq!(Response::decode(&response.encode()), Some(response));
+            assert!(
+                seen.insert(response.encode()),
+                "{response:?} shares an encoding"
+            );
+        }
+
+        // Every possible frame either fails or decodes to something whose
+        // encoding is that very frame.
+        for code in 0..=u8::MAX {
+            for a in 0..=u8::MAX {
+                for b in [0u8, 1, 2, 0x80, 0xff] {
+                    for reserved in [0u8, 1] {
+                        let frame = [b'L', b'R', b'S', b'1', code, a, b, reserved];
+                        if let Some(response) = Response::decode(&frame) {
+                            assert_eq!(response.encode(), frame);
+                        }
+                    }
+                }
+            }
+        }
+        // A plain reply can't carry data.
+        for code in 0..=CODE_UNCONFIRMED {
+            assert_eq!(
+                Response::decode(&[b'L', b'R', b'S', b'1', code, 1, 0, 0]),
+                None
+            );
+            assert_eq!(
+                Response::decode(&[b'L', b'R', b'S', b'1', code, 0, 1, 0]),
+                None
+            );
+        }
+        assert_eq!(
+            Response::decode(&[b'L', b'R', b'S', b'1', CODE_STATUS, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            Response::decode(&[b'L', b'R', b'S', b'1', CODE_STATUS, 6, 0, 0]),
+            None
+        );
+        assert_eq!(
+            Response::decode(&[b'L', b'R', b'S', b'1', CODE_STATUS, 1, 2, 0]),
+            None
+        );
 
         let base = Response::Done.encode();
         for bit in 0..RESPONSE_LEN * 8 {

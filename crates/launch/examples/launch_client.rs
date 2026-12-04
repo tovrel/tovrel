@@ -8,6 +8,9 @@
 //!   launch_client start   <workspace> <start>
 //!   launch_client stop    <workspace> <start>
 //!   launch_client delete  <workspace>
+//!   launch_client query   <workspace> <start>
+//!   launch_client set-image <workspace> <image>
+//!   launch_client list
 //!   launch_client zeros             56 zero bytes, which are not a request
 //!   launch_client partial           ten bytes of a request, then nothing
 
@@ -64,12 +67,32 @@ fn main() -> ExitCode {
             .zip(st(start))
             .map(|(workspace, start)| Request::Stop { workspace, start }),
         ["delete", workspace] => ws(workspace).map(|workspace| Request::Delete { workspace }),
-        ["zeros"] | ["partial"] => None,
+        ["query", workspace, start] => ws(workspace)
+            .zip(st(start))
+            .map(|(workspace, start)| Request::Query { workspace, start }),
+        ["set-image", workspace, image] => ws(workspace)
+            .zip(ImageId::from_hex(image))
+            .map(|(workspace, image)| Request::SetImage { workspace, image }),
+        ["zeros"] | ["partial"] | ["list"] => None,
         _ => {
-            eprintln!("usage: launch_client create|prepare|start|stop|delete|zeros|partial ...");
+            eprintln!(
+                "usage: launch_client create|prepare|start|stop|delete|query|set-image|list|zeros|partial ..."
+            );
             return ExitCode::FAILURE;
         }
     };
+    if args.as_slice() == ["list"] {
+        // One line: the reply, then the identifiers in the order they came.
+        match tovrel_launch_wire::list(std::path::Path::new(&socket), timeout) {
+            Ok(Ok(workspaces)) => {
+                let ids: Vec<String> = workspaces.iter().map(ToString::to_string).collect();
+                println!("List {}", ids.join(" "));
+            }
+            Ok(Err(response)) => println!("{response:?}"),
+            Err(error) => println!("error: {}", error.kind()),
+        }
+        return ExitCode::SUCCESS;
+    }
     let reply = match (args.as_slice(), request) {
         (["zeros"], _) => raw(&[0u8; REQUEST_LEN]),
         (["partial"], _) => raw(&[0u8; 10]),

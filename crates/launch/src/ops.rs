@@ -258,26 +258,48 @@ impl Launcher {
         Ok(self.store.load(workspace)?)
     }
 
-    /// Records a new workspace and makes its directories and its lock file.
+    /// The digest recorded for an installed image at installation.
     ///
-    /// The image must be installed: a directory named by the image ID that
-    /// holds `rootfs` and a `sha256` file written at installation. The digest
-    /// is recorded with the workspace. The image's contents are not checked
-    /// against it here.
-    pub fn create(&self, workspace: WorkspaceId, image: ImageId) -> Result<Record, OpError> {
+    /// An installed image is a directory named by the image ID that holds
+    /// `rootfs` and a `sha256` file, all root's. The image's contents are not
+    /// checked against the digest here.
+    fn installed_image(&self, image: ImageId) -> Result<[u8; 32], OpError> {
         let image_dir = self.image_dir(image);
-        let rootfs = fs::symlink_metadata(image_dir.join("rootfs"))?;
+        // An image that isn't there is a request the rules refuse, not an
+        // operation that failed part way.
+        let not_installed = OpError::Refused("image is not an installed image");
+        let rootfs = match fs::symlink_metadata(image_dir.join("rootfs")) {
+            Ok(rootfs) => rootfs,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(not_installed),
+            Err(error) => return Err(error.into()),
+        };
         if !(rootfs.is_dir() && rootfs.uid() == 0 && rootfs.mode() & 0o022 == 0) {
-            return Err(OpError::Refused("image is not an installed image"));
+            return Err(not_installed);
         }
         let digest_path = image_dir.join("sha256");
         expect_root_file(&digest_path)?;
         let digest_text = fs::read_to_string(&digest_path)?;
-        let digest = digest_text
+        digest_text
             .strip_suffix('\n')
             .and_then(parse_sha256)
-            .ok_or(OpError::Refused("image digest is unreadable"))?;
+            .ok_or(OpError::Refused("image digest is unreadable"))
+    }
 
+    /// Whether any cgroup of the workspace's slice has a process. A slice
+    /// that doesn't exist has none.
+    fn has_processes(&self, workspace: WorkspaceId) -> Result<bool, OpError> {
+        match cgroup::other_populated(&self.slice_cgroup(workspace), "") {
+            Ok(populated) => Ok(!populated.is_empty()),
+            Err(CgroupError::Io(io::ErrorKind::NotFound)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Records a new workspace and makes its directories and its lock file.
+    /// The image must be installed; its digest is recorded with the
+    /// workspace.
+    pub fn create(&self, workspace: WorkspaceId, image: ImageId) -> Result<Record, OpError> {
+        let digest = self.installed_image(image)?;
         let record = self.store.create(workspace, image, digest)?;
         let ids = self.ids(&record)?;
         create_workspace_dirs(Path::new(&self.config.data_root), workspace, &ids)?;
@@ -463,6 +485,86 @@ impl Launcher {
             {
                 last.outcome = outcome;
                 last.unix_seconds = now_seconds();
+            }
+        })?;
+        Ok(())
+    }
+
+    /// What is recorded about a start, and whether the kernel shows a process
+    /// in its cgroup right now.
+    pub fn query(
+        &self,
+        workspace: WorkspaceId,
+        start: StartId,
+    ) -> Result<(StartOutcome, bool), OpError> {
+        let (_, last) = self.record_for_start(workspace, start)?;
+        let running = !cgroup::presence(&self.unit_cgroup(workspace, start))?.is_stopped();
+        Ok((last.outcome, running))
+    }
+
+    /// The workspaces that have a process right now, from the kernel's view
+    /// of the cgroups and not from the records.
+    pub fn list_running(&self) -> Result<Vec<WorkspaceId>, OpError> {
+        let all = Path::new(CGROUP_ROOT)
+            .join(names::product_slice())
+            .join(names::workspaces_slice());
+        let entries = match fs::read_dir(&all) {
+            Ok(entries) => entries,
+            // No workspace has been started since boot.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let prefix = format!("{}-", names::workspaces_slice().trim_end_matches(".slice"));
+        let mut running = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            // Anything in this slice that isn't a workspace's slice is not
+            // ours to explain; say so instead of leaving it out.
+            let workspace = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(&prefix))
+                .and_then(|name| name.strip_suffix(".slice"))
+                .and_then(WorkspaceId::from_hex)
+                .ok_or(OpError::Cgroup(CgroupError::Unexpected))?;
+            if !cgroup::presence(&entry.path())?.is_stopped() {
+                running.push(workspace);
+            }
+        }
+        running.sort();
+        Ok(running)
+    }
+
+    /// Gives a workspace another installed image. Nothing of the workspace
+    /// may be running: decided from the kernel's view of its slice, and from
+    /// the record of its last start.
+    pub fn set_image(&self, workspace: WorkspaceId, image: ImageId) -> Result<(), OpError> {
+        let record = self.store.load(workspace)?;
+        if record.state != WorkspaceState::Usable {
+            return Err(OpError::Refused("workspace is being deleted or is deleted"));
+        }
+        match record.last_start.map(|last| last.outcome) {
+            None | Some(StartOutcome::Prepared | StartOutcome::Stopped | StartOutcome::Failed) => {}
+            Some(StartOutcome::Started | StartOutcome::StopUnconfirmed) => {
+                return Err(OpError::Refused("the workspace is not confirmed stopped"));
+            }
+        }
+        if self.has_processes(workspace)? {
+            return Err(OpError::Refused("the workspace has processes"));
+        }
+        let digest = self.installed_image(image)?;
+        self.store.update(workspace, |record| {
+            record.image = image;
+            record.image_sha256 = digest;
+            // A start that was prepared with the old image's settings must
+            // not be started with them.
+            if let Some(last) = record.last_start.as_mut()
+                && last.outcome == StartOutcome::Prepared
+            {
+                last.outcome = StartOutcome::Failed;
             }
         })?;
         Ok(())

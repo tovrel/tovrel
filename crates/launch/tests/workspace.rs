@@ -150,24 +150,31 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     mode(&dir.join("records"), 0o700);
     mode(&dir.join("run"), 0o711);
     mode(&dir.join("data"), 0o711);
-    let rootfs = dir.join("images").join(image.to_string()).join("rootfs");
-    for mount_point in [
-        "proc",
-        "dev",
-        "sys",
-        "work",
-        "tmp",
-        "run/tovrel/bin",
-        "run/tovrel/host",
-        "run/tovrel/net",
-    ] {
-        fs::create_dir_all(rootfs.join(mount_point)).unwrap();
+    // Two installed images: only mount points and a digest each.
+    let other_image = ImageId::from_bytes([0xc3; 16]);
+    for (installed, digest) in [(image, "ab"), (other_image, "cd")] {
+        let rootfs = dir
+            .join("images")
+            .join(installed.to_string())
+            .join("rootfs");
+        for mount_point in [
+            "proc",
+            "dev",
+            "sys",
+            "work",
+            "tmp",
+            "run/tovrel/bin",
+            "run/tovrel/host",
+            "run/tovrel/net",
+        ] {
+            fs::create_dir_all(rootfs.join(mount_point)).unwrap();
+        }
+        fs::write(
+            rootfs.parent().unwrap().join("sha256"),
+            format!("{}\n", digest.repeat(32)),
+        )
+        .unwrap();
     }
-    fs::write(
-        rootfs.parent().unwrap().join("sha256"),
-        format!("{}\n", "ab".repeat(32)),
-    )
-    .unwrap();
     // The first program in the container: a script run by a static busybox
     // that sits next to it. It leaves a mark in the workspace's files and
     // then stays, as the real one would.
@@ -313,6 +320,11 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     let ids = config.range.slot(record.slot).unwrap();
     assert_eq!(ask("create", None, Some(&image.to_string())), "Refused");
 
+    // Nothing runs yet, and only the core may ask what does.
+    assert_eq!(ask_as(CORE, &["list"]), "List");
+    assert_eq!(ask_as(0, &["list"]), "Forbidden");
+    assert_eq!(ask("query", Some(start(1)), None), "Refused");
+
     // Nothing starts that wasn't prepared.
     assert_eq!(ask("start", Some(start(1)), None), "Refused");
 
@@ -347,7 +359,22 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
         }
     }
 
-    // While it runs: no second start, and not the same one again.
+    // What the launcher says about it, from its record and from the kernel.
+    assert_eq!(
+        ask("query", Some(start(1)), None),
+        "Status { state: Started, running: true }"
+    );
+    assert_eq!(ask_as(CORE, &["list"]), format!("List {ws_text}"));
+    // A start the workspace never had is not answered for.
+    assert_eq!(ask("query", Some(start(9)), None), "Refused");
+
+    // While it runs: no other image, no second start, and not the same one
+    // again.
+    assert_eq!(
+        ask("set-image", None, Some(&other_image.to_string())),
+        "Refused"
+    );
+    assert_eq!(launcher.record(workspace).unwrap().image, image);
     assert_eq!(ask("prepare", Some(start(2)), Some("open")), "Refused");
     assert_eq!(ask("start", Some(start(1)), None), "Refused");
     // A second supervisor started behind the launcher's back refuses, and
@@ -369,10 +396,40 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     let left = fs::read_to_string(unit_cgroup(start(1)).join("cgroup.procs")).unwrap_or_default();
     assert_eq!(left, "", "processes are left after a confirmed stop");
     assert_eq!(ask("start", Some(start(1)), None), "Refused");
+    assert_eq!(
+        ask("query", Some(start(1)), None),
+        "Status { state: Stopped, running: false }"
+    );
+    assert_eq!(ask_as(CORE, &["list"]), "List");
 
-    // A new start, private this time. The files are still there.
+    // Stopped: now the image may change, but only to an installed one.
+    let missing = ImageId::from_bytes([0xee; 16]);
+    assert_eq!(
+        ask("set-image", None, Some(&missing.to_string())),
+        "Refused"
+    );
+    assert_eq!(launcher.record(workspace).unwrap().image, image);
+    assert_eq!(
+        ask("set-image", None, Some(&other_image.to_string())),
+        "Done"
+    );
+    let changed = launcher.record(workspace).unwrap();
+    assert_eq!(
+        (changed.image, changed.image_sha256),
+        (other_image, [0xcd; 32])
+    );
+    // The workspace keeps its IDs and its files.
+    assert_eq!(
+        (changed.slot, changed.host_id_first),
+        (record.slot, record.host_id_first)
+    );
+
+    // A new start, private this time, from the other image. The files are
+    // still there.
     assert_eq!(ask("prepare", Some(start(3)), Some("private")), "Done");
     assert!(start_dir(start(3)).join("host").exists() && !start_dir(start(3)).join("net").exists());
+    let settings = fs::read_to_string(start_dir(start(3)).join("bundle/config.json")).unwrap();
+    assert!(settings.contains(&other_image.to_string()) && !settings.contains(&image.to_string()));
     assert_eq!(ask("start", Some(start(3)), None), "Done");
     wait_for("the second mark", || {
         fs::read_to_string(&log).unwrap() == "1000\n1000\n"

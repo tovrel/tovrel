@@ -27,11 +27,12 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use rustix::net::sockopt::socket_peercred;
-use tovrel_launch_wire::{REQUEST_LEN, Request, Response, decode};
+use tovrel_launch_wire::{REQUEST_LEN, Request, Response, StartState, WorkspaceId, decode};
 
 use crate::cgroup::StopOutcome;
 use crate::config::Config;
 use crate::ops::{Launcher, OpError};
+use crate::record::StartOutcome;
 use crate::store::StoreError;
 
 /// The argument that makes the executable answer one request on its
@@ -82,8 +83,9 @@ fn answer_for(result: Result<(), OpError>) -> Response {
     }
 }
 
-/// Carries out one decoded request.
-fn carry_out(request: Request) -> Response {
+/// Carries out one decoded request. For a list request, the identifiers that
+/// follow the reply are put into `following`.
+fn carry_out(request: Request, following: &mut Vec<WorkspaceId>) -> Response {
     let launcher = match Launcher::open() {
         Ok(launcher) => launcher,
         Err(error) => return answer_for(Err(error)),
@@ -110,15 +112,36 @@ fn carry_out(request: Request) -> Response {
             Ok(StopOutcome::Unconfirmed) => Response::Unconfirmed,
             Err(error) => answer_for(Err(error)),
         },
-        Request::Query { .. }
-        | Request::List
-        | Request::SetImage { .. }
-        | Request::SetDiskLimit { .. }
-        | Request::Delete { .. } => Response::Unsupported,
+        Request::Query { workspace, start } => match launcher.query(workspace, start) {
+            Ok((outcome, running)) => Response::Status {
+                state: match outcome {
+                    StartOutcome::Prepared => StartState::Prepared,
+                    StartOutcome::Started => StartState::Started,
+                    StartOutcome::Stopped => StartState::Stopped,
+                    StartOutcome::Failed => StartState::Failed,
+                    StartOutcome::StopUnconfirmed => StartState::StopUnconfirmed,
+                },
+                running,
+            },
+            Err(error) => answer_for(Err(error)),
+        },
+        Request::List => match launcher.list_running() {
+            Ok(running) => match u16::try_from(running.len()) {
+                Ok(count) => {
+                    following.extend(running);
+                    Response::List { count }
+                }
+                // More than a list reply can announce.
+                Err(_) => Response::Failed,
+            },
+            Err(error) => answer_for(Err(error)),
+        },
+        Request::SetImage { workspace, image } => answer_for(launcher.set_image(workspace, image)),
+        Request::SetDiskLimit { .. } | Request::Delete { .. } => Response::Unsupported,
     }
 }
 
-fn serve(stream: &mut UnixStream) -> io::Result<Response> {
+fn serve(stream: &mut UnixStream, following: &mut Vec<WorkspaceId>) -> io::Result<Response> {
     // Fails if standard input isn't a socket: then nobody is asking.
     let peer = socket_peercred(&*stream)?;
     let config = match Config::load() {
@@ -142,7 +165,7 @@ fn serve(stream: &mut UnixStream) -> io::Result<Response> {
         }
     };
     Ok(match decode(&frame) {
-        Ok(request) => carry_out(request),
+        Ok(request) => carry_out(request, following),
         Err(error) => {
             eprintln!("launcher: {error}");
             Response::Malformed
@@ -159,10 +182,19 @@ pub fn serve_main() -> u8 {
         return 1;
     };
     let mut stream = UnixStream::from(owned);
-    match serve(&mut stream) {
+    let mut following = Vec::new();
+    match serve(&mut stream, &mut following) {
         Ok(response) => {
-            let sent = stream.write_all(&response.encode());
-            u8::from(!(sent.is_ok() && response == Response::Done))
+            let mut reply = response.encode().to_vec();
+            for workspace in &following {
+                reply.extend_from_slice(workspace.as_bytes());
+            }
+            let sent = stream.write_all(&reply);
+            let carried_out = matches!(
+                response,
+                Response::Done | Response::Status { .. } | Response::List { .. }
+            );
+            u8::from(!(sent.is_ok() && carried_out))
         }
         Err(error) => {
             eprintln!("launcher: {}", error.kind());
