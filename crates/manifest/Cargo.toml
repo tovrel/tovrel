@@ -1,0 +1,13 @@
+[package]
+name = "tovrel-manifest"
+description = "The byte format of signed content: a JSON subset with one valid spelling per value."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependencies, on purpose: the guard links this crate.
+
+[lints]
+workspace = true

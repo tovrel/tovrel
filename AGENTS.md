@@ -5,13 +5,57 @@ not instructions for the Tovrel agent itself.
 
 ## Current state
 
-- Tovrel is at the design stage. **There is no code, build or test suite yet.**
+- Tovrel is still mostly a design. **The first code exists, but nothing runs
+  yet:** `crates/` holds the product-name constant, the encoding of signed
+  content (`manifest`), the workspace launcher's request format
+  (`launch-wire`), and parts of the launcher (`launch`): host IDs, unit names,
+  records on disk, the workspace lock, reading cgroups and process IDs, the
+  fixed container settings, the directories of a start, the steps that give
+  up host root, and the operations and the supervisor built from them
+  (`ops`). The launcher binary can act as a supervisor when systemd starts
+  it, but it reads no request yet, so nothing can ask it to do anything
+  except development examples. No disk quotas, no resource limits, no check
+  of image or gVisor files against hashes, no deletion. The tests pass on
+  Windows and on Linux (Debian 13).
+- `ops` is covered by one end-to-end test, `tests/workspace.rs`, which starts
+  a real workspace under systemd and gVisor. It is ignored by default and has
+  heavy requirements (below). The unit tests don't cover `ops`; say which of
+  the two you ran when you report on it.
+- The launcher depends on `nix` and `rustix`, on Linux only, as agreed with
+  the maintainer. Any further dependency there still needs agreement first.
+- `tests/data/` holds test data shared between languages. Don't edit a
+  generated file there by hand.
 - The layout in [ARCHITECTURE.md](ARCHITECTURE.md#planned-repository-layout) is
   a plan. Check that a file exists before you refer to it.
-- Don't invent commands, test results, benchmarks or features. When you add the
-  first build or test command, document it here in the same change.
+- Don't invent commands, test results, benchmarks or features. When you add a
+  build or test command, document it here in the same change.
 - Read [ARCHITECTURE.md](ARCHITECTURE.md) and [CONTRIBUTING.md](CONTRIBUTING.md)
   before making changes.
+
+## Build and test
+
+Rust 1.100 or later. Run these from the repository root before handing in a
+change:
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Some launcher code is for Linux only and isn't compiled elsewhere, so a run on
+Windows or macOS doesn't cover it. A few tests create files owned by other
+accounts; they are marked `ignore` and need root. The `privdrop` test really
+gives up root in a child process; without root it prints that it was skipped
+and tests nothing. The `workspace` test also needs systemd, a static busybox
+at `/usr/bin/busybox`, and an unpacked gVisor release named in
+`TOVREL_TEST_GVISOR`; it writes the launcher's configuration under `/etc`
+for its duration and refuses to run if one is already there. Run these only
+on a throwaway Linux machine or virtual machine:
+
+```bash
+sudo -E TOVREL_TEST_GVISOR=/path/to/gvisor cargo test --workspace -- --include-ignored
+```
 
 ## Security rules
 

@@ -1,0 +1,13 @@
+[package]
+name = "tovrel-launch-wire"
+description = "The fixed requests the workspace launcher accepts, and nothing else."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependencies, on purpose: the launcher runs as root and links this crate.
+
+[lints]
+workspace = true
