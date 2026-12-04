@@ -64,6 +64,12 @@ pub fn connection_config(salt: &[u8; SALT_LEN], content: Value) -> Option<[u8; 3
     commitment("connection-config", salt, content)
 }
 
+/// The commitment to content that was checked for planted instructions.
+/// The guard never has the content, only its SHA-256.
+pub fn checked_content(salt: &[u8; SALT_LEN], content_hash: &[u8; 32]) -> Option<[u8; 32]> {
+    commitment("check-content", salt, Value::Str(hex(content_hash)))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

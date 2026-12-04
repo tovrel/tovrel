@@ -302,6 +302,65 @@ BEGIN
     SELECT RAISE(ABORT, 'an attachment belongs to one action');
 END;
 
+-- Checks of outside content. A row is never removed while anything may
+-- depend on it.
+CREATE TABLE checks (
+    id           BLOB PRIMARY KEY CHECK (length(id) = 16),
+    -- The workspace that holds the content.
+    holder       BLOB NOT NULL REFERENCES workspaces (id),
+    -- 0 not checked, 1 nothing found, 2 suspected, 3 can't be checked,
+    -- 4 cleared by the user.
+    state        INTEGER NOT NULL CHECK (state BETWEEN 0 AND 4),
+    -- Whether an attempt to check it failed. It stays unchecked.
+    failed       INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1)),
+    -- The hash of the content that was checked, and the salt of the
+    -- commitment to it. Both are deleted with the holder.
+    content_hash BLOB CHECK (content_hash IS NULL OR length(content_hash) = 32),
+    salt         BLOB CHECK (salt IS NULL OR length(salt) = 32),
+    commitment   BLOB CHECK (commitment IS NULL OR length(commitment) = 32),
+    created_at   INTEGER NOT NULL
+) STRICT;
+
+-- A result is not taken back. Only a person clears a suspicion or a check
+-- that keeps failing; nothing clears content that can't be checked, and
+-- nothing makes checked content unchecked again.
+CREATE TRIGGER check_result_stands
+BEFORE UPDATE OF state ON checks
+WHEN NOT (
+    (OLD.state = 0 AND NEW.state IN (1, 2, 3, 4))
+    OR (OLD.state = 2 AND NEW.state = 4)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'a check does not move that way');
+END;
+
+-- The checks a workspace depends on directly: content it took in itself.
+CREATE TABLE workspace_checks (
+    workspace BLOB NOT NULL REFERENCES workspaces (id),
+    check_id  BLOB NOT NULL REFERENCES checks (id),
+    PRIMARY KEY (workspace, check_id)
+) STRICT, WITHOUT ROWID;
+
+-- What a workspace depended on when it saved something for others.
+CREATE TABLE snapshots (
+    id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+    source     BLOB NOT NULL REFERENCES workspaces (id),
+    created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE snapshot_checks (
+    snapshot BLOB NOT NULL REFERENCES snapshots (id),
+    check_id BLOB NOT NULL REFERENCES checks (id),
+    PRIMARY KEY (snapshot, check_id)
+) STRICT, WITHOUT ROWID;
+
+-- The snapshots whose content a workspace was given.
+CREATE TABLE workspace_snapshots (
+    workspace BLOB NOT NULL REFERENCES workspaces (id),
+    snapshot  BLOB NOT NULL REFERENCES snapshots (id),
+    PRIMARY KEY (workspace, snapshot)
+) STRICT, WITHOUT ROWID;
+
 -- The activity log. Records are only ever added. `record` is the canonical
 -- bytes of one record, `chain` their SHA-256.
 CREATE TABLE log (

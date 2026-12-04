@@ -38,8 +38,7 @@
 //! - what a card shows and how it is decided. A card can be created and
 //!   withdrawn, and nothing can approve one;
 //! - grants, so nothing is allowed without asking except a read;
-//! - external operations, stopping a task, and marking a workspace as
-//!   waiting for a check when a read is made;
+//! - stopping a task;
 //! - recording refusals in the activity log, which first needs an account
 //!   of how much of the log each task may fill.
 
@@ -55,7 +54,8 @@ use crate::attachment::{self, Listed};
 use crate::connection::{self, Kind};
 use crate::guard::{Denied, Entropy, Guard, Now};
 use crate::ids::{
-    ActionId, AttachmentId, CallId, CardId, ConnectionId, Nonce, ReceiptId, StartId, WorkspaceId,
+    ActionId, AttachmentId, CallId, CardId, CheckId, ConnectionId, Nonce, ReceiptId, StartId,
+    WorkspaceId,
 };
 use crate::log::{self, Entry};
 use crate::workspace::{self, State};
@@ -466,6 +466,7 @@ pub enum Verdict {
 pub struct ReadPermit {
     workspace: WorkspaceId,
     connection: ConnectionId,
+    check: CheckId,
 }
 
 impl ReadPermit {
@@ -477,6 +478,12 @@ impl ReadPermit {
     /// The connection to read from.
     pub fn connection(&self) -> ConnectionId {
         self.connection
+    }
+
+    /// The check under which what is read was registered. It is on disk,
+    /// and the workspace's grants are off, before the read is made.
+    pub fn check(&self) -> CheckId {
+        self.check
     }
 }
 
@@ -584,6 +591,7 @@ pub(crate) fn clear_workspace(
         [workspace.as_bytes().as_slice()],
     )?;
     attachment::clear_workspace(conn, workspace)?;
+    crate::check::clear_workspace(conn, workspace, now)?;
     conn.execute(
         "UPDATE actions SET params = NULL, fingerprint = NULL WHERE workspace = ?1",
         [workspace.as_bytes().as_slice()],
@@ -868,9 +876,13 @@ impl<E: Entropy> Guard<E> {
                 return Err(Denied::WrongConnectionState);
             }
         }
+        // What is about to be read is outside content: it is registered,
+        // and with that the workspace's grants are off, before it is read.
+        let check = self.register_content(issued.workspace, now)?;
         Ok(ReadPermit {
             workspace: issued.workspace,
             connection,
+            check,
         })
     }
 

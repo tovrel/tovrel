@@ -147,6 +147,14 @@ pub enum Denied {
     /// The external operation is not in the state this needs. One that was
     /// started is never started again.
     WrongExternalState,
+    /// No check has this identifier.
+    UnknownCheck,
+    /// The check is not in the state this needs.
+    WrongCheckState,
+    /// Not the content this check is about.
+    ChangedContent,
+    /// No snapshot has this identifier.
+    UnknownSnapshot,
     /// No upload is going on under this identifier.
     UnknownAttachment,
     /// The upload was not the size it declared, or declared a size that
@@ -211,6 +219,10 @@ impl core::fmt::Display for Denied {
             Self::ChangedTimer => "scheduled task has other settings now",
             Self::UnknownExternal => "unknown external operation",
             Self::WrongExternalState => "external operation is not in the required state",
+            Self::UnknownCheck => "unknown check",
+            Self::WrongCheckState => "check is not in the required state",
+            Self::ChangedContent => "not the content this check is about",
+            Self::UnknownSnapshot => "unknown snapshot",
             Self::UnknownAttachment => "unknown attachment",
             Self::BadUpload => "upload was not the size it declared",
             Self::BadName => "not a plain file name",
@@ -521,6 +533,12 @@ impl<E: Entropy> Guard<E> {
             Action::DeleteConnection { connection, config } => {
                 connection::fits(conn, Change::Delete, connection, config)
             }
+            Action::ConfirmFalseAlarm { check, content } => {
+                crate::check::fits(conn, check, content, false)
+            }
+            Action::AllowFailedCheck { check, content } => {
+                crate::check::fits(conn, check, content, true)
+            }
         }
     }
 
@@ -538,7 +556,9 @@ impl<E: Entropy> Guard<E> {
             | Action::Resume { .. }
             | Action::EnableConnection { .. }
             | Action::DisableConnection { .. }
-            | Action::DeleteConnection { .. } => self.issue(device, action, now),
+            | Action::DeleteConnection { .. }
+            | Action::ConfirmFalseAlarm { .. }
+            | Action::AllowFailedCheck { .. } => self.issue(device, action, now),
             // The guard has to be given the name, or the settings, first.
             Action::AddDevice { .. } | Action::CreateConnection { .. } => Err(Denied::NeedsContent),
         }
@@ -607,7 +627,9 @@ impl<E: Entropy> Guard<E> {
             | Action::CreateConnection { .. }
             | Action::EnableConnection { .. }
             | Action::DisableConnection { .. }
-            | Action::DeleteConnection { .. } => None,
+            | Action::DeleteConnection { .. }
+            | Action::ConfirmFalseAlarm { .. }
+            | Action::AllowFailedCheck { .. } => None,
         };
         // For a new connection: the settings and salt the guard stored when
         // it made the offer, checked the same way.
@@ -627,7 +649,9 @@ impl<E: Entropy> Guard<E> {
             | Action::Resume { .. }
             | Action::EnableConnection { .. }
             | Action::DisableConnection { .. }
-            | Action::DeleteConnection { .. } => None,
+            | Action::DeleteConnection { .. }
+            | Action::ConfirmFalseAlarm { .. }
+            | Action::AllowFailedCheck { .. } => None,
         };
 
         let tx = self
@@ -680,6 +704,9 @@ impl<E: Entropy> Guard<E> {
             Action::DeleteConnection { connection, .. } => {
                 connection::apply(&tx, Change::Delete, connection, now)?;
             }
+            Action::ConfirmFalseAlarm { check, .. } | Action::AllowFailedCheck { check, .. } => {
+                crate::check::clear(&tx, check)?;
+            }
         }
         let signed = Signed {
             device,
@@ -706,6 +733,8 @@ impl<E: Entropy> Guard<E> {
             Action::DeleteConnection { connection, .. } => {
                 Entry::ConnectionDeleted { connection, signed }
             }
+            Action::ConfirmFalseAlarm { check, .. } => Entry::FalseAlarmConfirmed { check, signed },
+            Action::AllowFailedCheck { check, .. } => Entry::FailedCheckAllowed { check, signed },
         };
         log::append(&tx, now.unix_seconds, &entry)?;
         tx.execute(

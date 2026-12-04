@@ -38,8 +38,8 @@ use sha2::{Digest, Sha256};
 use tovrel_manifest::{Int, Key, Value, decode, encode};
 
 use crate::ids::{
-    ActionId, CardId, ConnectionId, DeviceId, ExternalId, ReleaseId, StartId, SwitchId, TimerId,
-    WorkspaceId,
+    ActionId, CardId, CheckId, ConnectionId, DeviceId, ExternalId, ReleaseId, StartId, SwitchId,
+    TimerId, WorkspaceId,
 };
 use crate::workspace::{Origin, State};
 
@@ -211,6 +211,31 @@ pub enum Entry {
         /// The card.
         card: CardId,
         /// The decision of the device that rejected.
+        signed: Signed,
+    },
+    /// A check found what may be planted instructions. Every workspace that
+    /// depends on it can use no grant.
+    CheckSuspected {
+        /// The check.
+        check: CheckId,
+    },
+    /// Content can't be checked. Grants stay off for what depends on it.
+    CheckImpossible {
+        /// The check.
+        check: CheckId,
+    },
+    /// The user confirmed that a suspicion was a false alarm.
+    FalseAlarmConfirmed {
+        /// The check.
+        check: CheckId,
+        /// The agreement of the device that confirmed.
+        signed: Signed,
+    },
+    /// The user let content whose check keeps failing count as checked.
+    FailedCheckAllowed {
+        /// The check.
+        check: CheckId,
+        /// The agreement of the device that allowed it.
         signed: Signed,
     },
     /// A release was approved. One open workspace can be created from it.
@@ -390,6 +415,22 @@ fn record_bytes(seq: u64, prev: &[u8; 32], at: i64, entry: &Entry) -> Option<Vec
         Entry::CardRejected { card, signed } => {
             put("card", Value::Str(card.to_string()))?;
             ("card-rejected", Some(signed))
+        }
+        Entry::CheckSuspected { check } => {
+            put("check", Value::Str(check.to_string()))?;
+            ("check-suspected", None)
+        }
+        Entry::CheckImpossible { check } => {
+            put("check", Value::Str(check.to_string()))?;
+            ("check-impossible", None)
+        }
+        Entry::FalseAlarmConfirmed { check, signed } => {
+            put("check", Value::Str(check.to_string()))?;
+            ("false-alarm-confirmed", Some(signed))
+        }
+        Entry::FailedCheckAllowed { check, signed } => {
+            put("check", Value::Str(check.to_string()))?;
+            ("failed-check-allowed", Some(signed))
         }
         Entry::ReleaseApproved {
             card,

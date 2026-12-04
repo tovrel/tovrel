@@ -156,6 +156,18 @@ id_type!(
     AttachmentId,
     16
 );
+id_type!(
+    /// Identifies a check of one piece of outside content for instructions
+    /// planted in it.
+    CheckId,
+    16
+);
+id_type!(
+    /// Identifies a snapshot: the checks a workspace depended on at the
+    /// moment it saved something for others.
+    SnapshotId,
+    16
+);
 
 impl DeviceId {
     /// The identifier of the device with this public key.

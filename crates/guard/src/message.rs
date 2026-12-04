@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use tovrel_brand::PRODUCT_ID;
 use tovrel_manifest::{Int, Key, Value, encode};
 
-use crate::ids::{CardId, ConnectionId, DeviceId, InstanceId, Nonce};
+use crate::ids::{CardId, CheckId, ConnectionId, DeviceId, InstanceId, Nonce};
 
 fn hex(bytes: &[u8]) -> String {
     use core::fmt::Write as _;
@@ -85,6 +85,20 @@ pub enum Action {
         /// The commitment to the configuration the user saw.
         config: [u8; 32],
     },
+    /// Confirm that a suspected injection was a false alarm.
+    ConfirmFalseAlarm {
+        /// The check.
+        check: CheckId,
+        /// The salted commitment to the content the user was shown.
+        content: [u8; 32],
+    },
+    /// Let content count as checked although its check keeps failing.
+    AllowFailedCheck {
+        /// The check.
+        check: CheckId,
+        /// The salted commitment to the content the user was shown.
+        content: [u8; 32],
+    },
 }
 
 impl Action {
@@ -98,6 +112,8 @@ impl Action {
             Self::EnableConnection { .. } => "connection-enable",
             Self::DisableConnection { .. } => "connection-disable",
             Self::DeleteConnection { .. } => "connection-delete",
+            Self::ConfirmFalseAlarm { .. } => "check-false-alarm",
+            Self::AllowFailedCheck { .. } => "check-allow-failed",
         };
         format!("{PRODUCT_ID}/{name}/v1")
     }
@@ -132,6 +148,17 @@ impl Action {
             | Self::DeleteConnection { connection, config } => {
                 body.insert(Key::new("connection")?, Value::Str(connection.to_string()));
                 body.insert(Key::new("config_commitment")?, Value::Str(hex(&config)));
+            }
+            Self::ConfirmFalseAlarm { check, content } => {
+                body.insert(Key::new("check")?, Value::Str(check.to_string()));
+                body.insert(Key::new("content_commitment")?, Value::Str(hex(&content)));
+                // The result the user is overruling.
+                body.insert(Key::new("result")?, Value::Str("suspected".to_owned()));
+            }
+            Self::AllowFailedCheck { check, content } => {
+                body.insert(Key::new("check")?, Value::Str(check.to_string()));
+                body.insert(Key::new("content_commitment")?, Value::Str(hex(&content)));
+                body.insert(Key::new("result")?, Value::Str("failed".to_owned()));
             }
         }
         Some(Value::Object(body))

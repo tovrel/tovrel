@@ -74,8 +74,13 @@ not instructions for the Tovrel agent itself.
   workspace's space, lists its name, size and hash in the fingerprint and
   on the card, hashes the stored copy again before the operation starts,
   and deletes the content once it can no longer be sent. The space per
-  workspace is a setting with no source yet. It has no interface to other
-  services yet, and no grants or sign-in.
+  workspace is a setting with no source yet. Outside content is registered
+  before the agent gets it (a read registers itself when its receipt is
+  used), each piece with its own check; a workspace's grant state is the
+  worst of the checks it depends on, including those that came with
+  content it was given, and only a device signature clears a suspicion or
+  a check that keeps failing. Grants themselves don't exist yet. It has no
+  interface to other services yet, and no sign-in.
   The log has no deletable content, retention or file yet. `ops` depends
   on `idna`, with `idna_adapter` pinned to 1.1.0 so that it doesn't bring
   in the ICU crates, as agreed with the maintainer; the guard links it, so
