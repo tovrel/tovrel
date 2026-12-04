@@ -264,6 +264,44 @@ BEGIN
     SELECT RAISE(ABORT, 'a scheduled task changes only with a new version');
 END;
 
+-- Attachments: files stored with the guard before the action that sends
+-- them is submitted.
+CREATE TABLE attachments (
+    id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+    -- The workspace that uploaded it. Nobody else can use it.
+    workspace  BLOB NOT NULL REFERENCES workspaces (id),
+    -- Deleted with the workspace, all three.
+    name       TEXT,
+    size       INTEGER,
+    sha256     BLOB CHECK (sha256 IS NULL OR length(sha256) = 32),
+    -- 0 while it is being uploaded.
+    complete   INTEGER NOT NULL CHECK (complete IN (0, 1)),
+    -- Bytes of the workspace's allowance it holds: its size while the
+    -- content is stored or expected, 0 afterwards.
+    held       INTEGER NOT NULL CHECK (held >= 0),
+    -- The action it was put into, and where in that action's list.
+    action     BLOB REFERENCES actions (id),
+    position   INTEGER,
+    created_at INTEGER NOT NULL,
+    CHECK ((action IS NULL) = (position IS NULL))
+) STRICT;
+
+-- The content, in the pieces it arrived in.
+CREATE TABLE attachment_chunks (
+    attachment BLOB NOT NULL REFERENCES attachments (id),
+    seq        INTEGER NOT NULL,
+    data       BLOB NOT NULL,
+    PRIMARY KEY (attachment, seq)
+) STRICT, WITHOUT ROWID;
+
+-- An attachment goes into one action and stays there.
+CREATE TRIGGER attachment_is_attached_once
+BEFORE UPDATE OF action ON attachments
+WHEN OLD.action IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'an attachment belongs to one action');
+END;
+
 -- The activity log. Records are only ever added. `record` is the canonical
 -- bytes of one record, `chain` their SHA-256.
 CREATE TABLE log (

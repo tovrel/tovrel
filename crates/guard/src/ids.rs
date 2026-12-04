@@ -150,6 +150,12 @@ id_type!(
     TimerId,
     16
 );
+id_type!(
+    /// Identifies an uploaded attachment. Only the workspace that uploaded
+    /// it can use it.
+    AttachmentId,
+    16
+);
 
 impl DeviceId {
     /// The identifier of the device with this public key.

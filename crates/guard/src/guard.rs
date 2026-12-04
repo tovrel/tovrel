@@ -25,10 +25,11 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::action::IssuedReceipt;
 use crate::add::PendingName;
+use crate::attachment::Upload;
 use crate::commit;
 use crate::connection::{self, Change, PendingConnection};
 use crate::db::{Db, DbError};
-use crate::ids::{DeviceId, InstanceId, Nonce, ReceiptId};
+use crate::ids::{AttachmentId, DeviceId, InstanceId, Nonce, ReceiptId};
 use crate::key::{DeviceKey, SIGNATURE_LEN};
 use crate::log::{self, Entry, Signed};
 use crate::message::Action;
@@ -146,6 +147,16 @@ pub enum Denied {
     /// The external operation is not in the state this needs. One that was
     /// started is never started again.
     WrongExternalState,
+    /// No upload is going on under this identifier.
+    UnknownAttachment,
+    /// The upload was not the size it declared, or declared a size that
+    /// can't be written down. It was deleted.
+    BadUpload,
+    /// Not a plain file name.
+    BadName,
+    /// The workspace's space for attachments is used up. What it has
+    /// stored stays; it can free space by giving something up.
+    NoSpace,
     /// The receipt was never issued, was used, has expired, was voided by a
     /// restart, or is for another read.
     BadReceipt,
@@ -200,6 +211,10 @@ impl core::fmt::Display for Denied {
             Self::ChangedTimer => "scheduled task has other settings now",
             Self::UnknownExternal => "unknown external operation",
             Self::WrongExternalState => "external operation is not in the required state",
+            Self::UnknownAttachment => "unknown attachment",
+            Self::BadUpload => "upload was not the size it declared",
+            Self::BadName => "not a plain file name",
+            Self::NoSpace => "the workspace's space for attachments is used up",
             Self::BadReceipt => "receipt is not valid for this read",
             Self::NotCleared => "done, but deleted content is not yet cleared",
             Self::NoEntropy => "no random bytes",
@@ -248,6 +263,10 @@ pub struct Settings {
     /// How long a receipt for a read can be used. It only has to cover the
     /// hop between two host services; the value comes from measuring that.
     pub receipt_lifetime: Duration,
+    /// How many bytes of attachments one workspace may have stored or be
+    /// uploading at a time. Computed by whoever installs the guard, from
+    /// the disk and the user's choices.
+    pub attachment_space: u64,
     /// The console's origin, as configured on the host. It is part of what a
     /// pairing proves.
     pub console_origin: String,
@@ -264,6 +283,7 @@ pub struct Guard<E: Entropy> {
     pub(crate) pending_names: HashMap<Nonce, PendingName>,
     pub(crate) pending_connections: HashMap<Nonce, PendingConnection>,
     pub(crate) receipts: HashMap<ReceiptId, IssuedReceipt>,
+    pub(crate) uploads: HashMap<AttachmentId, Upload>,
 }
 
 impl<E: Entropy> Guard<E> {
@@ -280,11 +300,14 @@ impl<E: Entropy> Guard<E> {
             pending_names: HashMap::new(),
             pending_connections: HashMap::new(),
             receipts: HashMap::new(),
+            uploads: HashMap::new(),
         };
         // A restart leaves every unfinished switch unfinished.
         guard.discard_confirmations().map_err(|_| DbError::Sqlite)?;
         // And nothing that was approved before the restart starts after it.
         guard.settle_externals(now).map_err(|_| DbError::Sqlite)?;
+        // An upload that was going on is over.
+        guard.discard_incomplete().map_err(|_| DbError::Sqlite)?;
         Ok(guard)
     }
 
@@ -753,6 +776,7 @@ pub(crate) mod tests {
             nonce_lifetime: LIFE,
             pairing_lifetime: PAIRING_LIFE,
             receipt_lifetime: RECEIPT_LIFE,
+            attachment_space: 1 << 20,
             console_origin: ORIGIN.to_owned(),
         }
     }

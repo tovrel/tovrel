@@ -37,7 +37,8 @@
 
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
-use crate::action::{self, Operation, fingerprint};
+use crate::action::{self, Operation, fingerprint_with};
+use crate::attachment::{self, Listed};
 use crate::connection::{self, Kind};
 use crate::guard::{Denied, Entropy, Guard, Now};
 use crate::ids::{ActionId, CardId, ConnectionId, ExternalId, WorkspaceId};
@@ -119,6 +120,8 @@ pub struct ExternalContent {
     pub operation: Operation,
     /// The parameters, exactly as they were approved.
     pub params: Vec<u8>,
+    /// The attachments, in order. Their content is read separately.
+    pub attachments: Vec<Listed>,
 }
 
 /// Proof that "started" is on disk for this operation. It can only be had
@@ -198,7 +201,12 @@ fn content(
         return Ok((workspace, None));
     };
     let connection = ConnectionId::from_bytes(action::id16(connection)?);
-    if stored.as_deref() != Some(fingerprint(Some(connection), operation, &params).as_slice()) {
+    let Some(attachments) = attachment::listed(conn, action)? else {
+        return Ok((workspace, None));
+    };
+    let print = fingerprint_with(Some(connection), operation, &params, &attachments)
+        .ok_or(Denied::Unencodable)?;
+    if stored.as_deref() != Some(print.as_slice()) {
         return Ok((workspace, None));
     }
     Ok((
@@ -207,6 +215,7 @@ fn content(
             connection,
             operation,
             params,
+            attachments,
         }),
     ))
 }
@@ -225,6 +234,10 @@ fn obstacle(conn: &rusqlite::Connection, action: ActionId) -> Result<Option<Deni
     let Some(content) = content else {
         return Ok(Some(Denied::Storage));
     };
+    // The stored copies are hashed again: what starts is what was approved.
+    if !attachment::intact(conn, action)? {
+        return Ok(Some(Denied::Storage));
+    }
     Ok(match connection::enabled_kind(conn, content.connection)? {
         Some(Kind::Mail) => None,
         Some(Kind::Model | Kind::Search) | None => Some(Denied::WrongConnectionState),
@@ -245,6 +258,13 @@ fn end(
     if changed != 1 {
         return Err(Denied::Storage);
     }
+    // It will not be sent, or not again: its attachments' content goes.
+    let action: Vec<u8> = conn.query_row(
+        "SELECT action FROM externals WHERE id = ?1",
+        [id.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    attachment::drop_content(conn, ActionId::from_bytes(action::id16(action)?))?;
     log::append(
         conn,
         now.unix_seconds,
@@ -475,7 +495,8 @@ mod tests {
             ExternalContent {
                 connection: mail,
                 operation: Operation::MailSend,
-                params: SEND.to_vec()
+                params: SEND.to_vec(),
+                attachments: Vec::new(),
             }
         );
         // Taking the content changed nothing.

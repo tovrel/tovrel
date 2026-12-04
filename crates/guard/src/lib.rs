@@ -28,7 +28,8 @@
 //!   one with a device's signature;
 //! - `external`: external operations, each started at most once;
 //! - `release`: releases, each good for creating one open workspace;
-//! - `schedule`: the confirmed settings of repeating scheduled tasks.
+//! - `schedule`: the confirmed settings of repeating scheduled tasks;
+//! - `attachment`: files stored before the action that sends them.
 //!
 //! Not here yet: attachments, grants, sign-in, changing a connection or entering its secret, the rest of the activity log (content, retention, the file), the
 //! small separate store for pausing when the disk is full, and any interface
@@ -38,6 +39,7 @@
 
 pub mod action;
 pub mod add;
+pub mod attachment;
 pub mod card;
 pub mod commit;
 pub mod connection;
