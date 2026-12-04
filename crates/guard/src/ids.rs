@@ -88,6 +88,24 @@ id_type!(
     Nonce,
     16
 );
+id_type!(
+    /// Identifies a workspace, the isolated computer of one task. Used once,
+    /// also after the workspace is deleted.
+    WorkspaceId,
+    16
+);
+id_type!(
+    /// Identifies one start of a workspace's container. New for every
+    /// start, and used once.
+    StartId,
+    16
+);
+id_type!(
+    /// Identifies one attempt to move a workspace to private. Confirmations
+    /// count only for the attempt they name.
+    SwitchId,
+    16
+);
 
 impl DeviceId {
     /// The identifier of the device with this public key.

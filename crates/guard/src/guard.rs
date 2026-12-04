@@ -95,6 +95,24 @@ pub enum Denied {
     /// This action needs content the guard must be given first; it has its
     /// own request.
     NeedsContent,
+    /// No workspace has this identifier.
+    UnknownWorkspace,
+    /// The identifier belongs to a workspace already, perhaps a deleted one.
+    KnownWorkspace,
+    /// The workspace has been deleted.
+    DeletedWorkspace,
+    /// The workspace is not in the state this needs.
+    WrongState,
+    /// Not the workspace's current start.
+    WrongStart,
+    /// The start's identifier was used before.
+    KnownStart,
+    /// The workspace has a current start.
+    Running,
+    /// Not the switch in progress.
+    WrongSwitch,
+    /// Everything is paused.
+    Paused,
     /// Random bytes could not be had.
     NoEntropy,
     /// The database refused. Nothing was changed.
@@ -119,6 +137,15 @@ impl core::fmt::Display for Denied {
             Self::NotCurrentPause => "not the current pause",
             Self::Unencodable => "action can't be encoded",
             Self::NeedsContent => "this action has its own request",
+            Self::UnknownWorkspace => "unknown workspace",
+            Self::KnownWorkspace => "workspace identifier is already used",
+            Self::DeletedWorkspace => "workspace is deleted",
+            Self::WrongState => "workspace is not in the required state",
+            Self::WrongStart => "not the workspace's current start",
+            Self::KnownStart => "start identifier is already used",
+            Self::Running => "workspace is running",
+            Self::WrongSwitch => "not the switch in progress",
+            Self::Paused => "everything is paused",
             Self::NoEntropy => "no random bytes",
             Self::Storage => "the database refused",
         })
@@ -182,7 +209,7 @@ impl<E: Entropy> Guard<E> {
     /// Starts on an existing database.
     pub fn open(db: Db, entropy: E, settings: Settings) -> Result<Self, DbError> {
         let instance = db.instance()?;
-        Ok(Self {
+        let mut guard = Self {
             db,
             instance,
             nonces: NonceTable::new(settings.nonce_lifetime),
@@ -190,7 +217,10 @@ impl<E: Entropy> Guard<E> {
             settings,
             pairing: None,
             pending_names: HashMap::new(),
-        })
+        };
+        // A restart leaves every unfinished switch unfinished.
+        guard.discard_confirmations().map_err(|_| DbError::Sqlite)?;
+        Ok(guard)
     }
 
     /// This installation's identifier.

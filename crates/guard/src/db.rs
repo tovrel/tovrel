@@ -59,6 +59,47 @@ CREATE TABLE pauses (
     lifted_by  BLOB
 ) STRICT;
 
+-- Workspaces. A row is never removed: an identifier is used once.
+CREATE TABLE workspaces (
+    id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+    -- 0 open, 1 switching, 2 private. It only ever goes up.
+    state      INTEGER NOT NULL CHECK (state IN (0, 1, 2)),
+    -- 0 the user, 1 an open task, 2 a private task.
+    origin     INTEGER NOT NULL,
+    parent     BLOB,
+    -- The current start; NULL while not running.
+    start      BLOB,
+    -- The switch in progress; set only while switching.
+    switch     BLOB,
+    -- Which services have confirmed the switch: a set of three bits.
+    confirmed  INTEGER NOT NULL DEFAULT 0 CHECK (confirmed BETWEEN 0 AND 7),
+    created_at INTEGER NOT NULL,
+    deleted_at INTEGER
+) STRICT;
+
+-- The rule that matters most about a workspace, kept by the database too:
+-- whatever the code above it does, a state never goes back.
+CREATE TRIGGER workspace_state_only_rises
+BEFORE UPDATE OF state ON workspaces
+WHEN NEW.state < OLD.state
+BEGIN
+    SELECT RAISE(ABORT, 'a workspace state cannot go back');
+END;
+
+CREATE TRIGGER workspace_is_never_removed
+BEFORE DELETE ON workspaces
+BEGIN
+    SELECT RAISE(ABORT, 'a workspace row is never removed');
+END;
+
+-- Every start there ever was. An identifier is used once.
+CREATE TABLE starts (
+    id            BLOB PRIMARY KEY CHECK (length(id) = 16),
+    workspace     BLOB NOT NULL REFERENCES workspaces (id),
+    registered_at INTEGER NOT NULL,
+    ended_at      INTEGER
+) STRICT;
+
 -- The activity log. Records are only ever added. `record` is the canonical
 -- bytes of one record, `chain` their SHA-256.
 CREATE TABLE log (

@@ -40,9 +40,11 @@ not instructions for the Tovrel agent itself.
   device with an existing device's signature over a salted commitment to
   its name, revoking a device, and pausing (no signature) and resuming (signed, bound to the
   number of the pause). Each of these decisions is written to the activity
-  log, a chain of records, in the same transaction. It has no interface to
-  other services yet, and no workspaces, actions, verdicts, approval cards,
-  grants or sign-in. The log has no deletable content, retention or
+  log, a chain of records, in the same transaction. It also keeps
+  workspaces: identifiers used once, at most one current start, and a state
+  that only moves from open to switching to private, the last step when
+  three services have confirmed. It has no interface to other services yet,
+  and no actions, verdicts, approval cards, grants or sign-in. The log has no deletable content, retention or
   file yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
   `p256`, as agreed with the maintainer; any further dependency there needs
   agreement first. It gets random bytes through a trait, so its tests are
