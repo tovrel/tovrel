@@ -52,6 +52,14 @@ CREATE TABLE pauses (
     lifted_at  INTEGER,
     lifted_by  BLOB
 ) STRICT;
+
+-- The activity log. Records are only ever added. `record` is the canonical
+-- bytes of one record, `chain` their SHA-256.
+CREATE TABLE log (
+    seq    INTEGER PRIMARY KEY,
+    record BLOB NOT NULL,
+    chain  BLOB NOT NULL CHECK (length(chain) = 32)
+) STRICT;
 ";
 
 /// Why the database could not be used.

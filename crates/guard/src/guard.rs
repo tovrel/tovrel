@@ -24,7 +24,8 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::db::{Db, DbError};
 use crate::ids::{DeviceId, InstanceId, Nonce};
-use crate::key::DeviceKey;
+use crate::key::{DeviceKey, SIGNATURE_LEN};
+use crate::log::{self, Entry, Signed};
 use crate::message::Action;
 use crate::nonce::{NonceError, NonceTable};
 
@@ -109,6 +110,12 @@ impl core::fmt::Display for Denied {
 }
 
 impl core::error::Error for Denied {}
+
+impl From<log::AppendError> for Denied {
+    fn from(_: log::AppendError) -> Self {
+        Self::Storage
+    }
+}
 
 impl From<rusqlite::Error> for Denied {
     fn from(_: rusqlite::Error) -> Self {
@@ -246,8 +253,15 @@ impl<E: Entropy> Guard<E> {
                 now.unix_seconds
             ],
         )?;
+        log::append(&tx, now.unix_seconds, &Entry::DeviceEnrolled { device: id })?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// The activity log's records after number `after`, as their bytes, for
+    /// a device to check with [`log::verify`] from the point it remembers.
+    pub fn log_after(&self, after: u64) -> Result<Vec<Vec<u8>>, Denied> {
+        Ok(log::read_after(&self.db.conn, after)?)
     }
 
     /// The number of the pause in effect, if anything is paused.
@@ -266,11 +280,21 @@ impl<E: Entropy> Guard<E> {
     /// signature. Pausing again while paused gives a new number, and only
     /// that one can then be lifted.
     pub fn pause(&mut self, now: Now) -> Result<u64, Denied> {
-        self.db.conn.execute(
+        let tx = self
+            .db
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO pauses (created_at) VALUES (?1)",
             [now.unix_seconds],
         )?;
-        u64::try_from(self.db.conn.last_insert_rowid()).map_err(|_| Denied::Storage)
+        let pause = u64::try_from(tx.last_insert_rowid()).map_err(|_| Denied::Storage)?;
+        // If it can't be recorded, it doesn't happen. For a pause that is
+        // the worse outcome; the design keeps a small separate store for
+        // exactly this, which doesn't exist yet.
+        log::append(&tx, now.unix_seconds, &Entry::Paused { pause })?;
+        tx.commit()?;
+        Ok(pause)
     }
 
     /// Whether the state an action depends on is what the action says.
@@ -372,6 +396,17 @@ impl<E: Entropy> Guard<E> {
                 )?;
             }
         }
+        let signed = Signed {
+            device,
+            bytes: signed,
+            signature: <[u8; SIGNATURE_LEN]>::try_from(signature)
+                .map_err(|_| Denied::BadSignature)?,
+        };
+        let entry = match action {
+            Action::RevokeDevice { target } => Entry::DeviceRevoked { target, signed },
+            Action::Resume { pause } => Entry::Resumed { pause, signed },
+        };
+        log::append(&tx, now.unix_seconds, &entry)?;
         tx.execute(
             "UPDATE devices SET last_verified_at = ?1 WHERE id = ?2",
             rusqlite::params![now.unix_seconds, device.as_bytes().as_slice()],
@@ -388,7 +423,7 @@ impl<E: Entropy> Guard<E> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     use super::*;
     use crate::db::tests::TempDir;
@@ -866,5 +901,211 @@ mod tests {
         drop(guard);
         let mut guard = reopen(&dir);
         assert!(guard.pause(at(100)).unwrap() > *seen.last().unwrap());
+    }
+
+    /// Every decision leaves a record, in order, and a device's agreement
+    /// can be checked later from the record alone and the roster's key.
+    #[test]
+    fn every_decision_is_recorded_and_signed_ones_can_be_checked() {
+        use tovrel_manifest::{Key, Value, decode};
+
+        let dir = TempDir::new();
+        let (mut guard, device) = with_device(&dir);
+        let id = device.key.device_id();
+        let pause = guard.pause(at(1)).unwrap();
+        sign_and_act(&mut guard, &device, Action::Resume { pause }, at(2)).unwrap();
+        sign_and_act(
+            &mut guard,
+            &device,
+            Action::RevokeDevice { target: id },
+            at(3),
+        )
+        .unwrap();
+
+        let records = guard.log_after(0).unwrap();
+        assert!(log::verify(0, &log::GENESIS, &records).is_ok());
+        let kinds: Vec<String> = records
+            .iter()
+            .map(|record| {
+                let Value::Object(members) = decode(record, 1).unwrap() else {
+                    panic!("not an object")
+                };
+                let Some(Value::Str(kind)) = members.get(&Key::new("kind").unwrap()) else {
+                    panic!("no kind")
+                };
+                kind.clone()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["device-enrolled", "paused", "resumed", "device-revoked"]
+        );
+
+        // From the records alone: the bytes that were signed and the
+        // signature verify against the key on the roster.
+        let key = guard.device(id).unwrap().unwrap().key;
+        for record in &records[2..] {
+            let Value::Object(members) = decode(record, 1).unwrap() else {
+                panic!("not an object")
+            };
+            let text = |name: &str| match members.get(&Key::new(name).unwrap()) {
+                Some(Value::Str(text)) => text.clone(),
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(text("signer"), id.to_string());
+            let signature: [u8; 64] = crate::ids::parse_hex(&text("signature")).unwrap();
+            assert!(key.verify(text("signed").as_bytes(), &signature));
+            assert!(text("signed").contains(&guard.instance().to_string()));
+        }
+        // A device that remembered the point after the second record sees
+        // the rest continue from there.
+        let remembered = log::chain_value(&records[1]);
+        let later = guard.log_after(2).unwrap();
+        assert_eq!(later.len(), 2);
+        assert!(log::verify(2, &remembered, &later).is_ok());
+    }
+
+    #[test]
+    fn what_was_refused_leaves_no_record() {
+        let dir = TempDir::new();
+        let (mut guard, device) = with_device(&dir);
+        let id = device.key.device_id();
+        let pause = guard.pause(at(1)).unwrap();
+        let before = guard.log_after(0).unwrap().len();
+
+        let action = Action::Resume { pause };
+        let (nonce, bytes) = guard.request_nonce(id, action, at(2)).unwrap();
+        let stranger = TestDevice::new(9);
+        assert!(
+            guard
+                .act(id, action, nonce, &stranger.sign(&bytes), at(3))
+                .is_err()
+        );
+        assert!(
+            guard
+                .act(
+                    id,
+                    Action::Resume { pause: pause + 1 },
+                    nonce,
+                    &device.sign(&bytes),
+                    at(3)
+                )
+                .is_err()
+        );
+        assert!(
+            guard
+                .enroll_from_terminal(stranger.key.as_bytes(), at(3))
+                .is_err()
+        );
+        assert_eq!(guard.log_after(0).unwrap().len(), before);
+    }
+
+    /// If the record can't be written, the decision is not carried out.
+    #[test]
+    fn a_decision_that_cannot_be_recorded_does_not_happen() {
+        let dir = TempDir::new();
+        let (mut guard, device) = with_device(&dir);
+        let id = device.key.device_id();
+        let pause = guard.pause(at(1)).unwrap();
+        let action = Action::Resume { pause };
+        let (nonce, bytes) = guard.request_nonce(id, action, at(2)).unwrap();
+        let signature = device.sign(&bytes);
+
+        // The log can no longer take a record.
+        guard
+            .db
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER log_full BEFORE INSERT ON log \
+                 BEGIN SELECT RAISE(ABORT, 'full'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            guard.act(id, action, nonce, &signature, at(3)),
+            Err(Denied::Storage)
+        );
+        assert_eq!(guard.paused(), Ok(Some(pause)), "resumed without a record");
+        assert_eq!(guard.pause(at(3)), Err(Denied::Storage));
+        assert_eq!(guard.paused(), Ok(Some(pause)), "paused without a record");
+        let new = TestDevice::new(2);
+        // (Not reachable through the rules while a device exists; checked
+        // on a second guard below.)
+        let _ = new;
+
+        // Once the log works again, the same signed request still goes
+        // through: the failure did not use its nonce up.
+        guard
+            .db
+            .conn
+            .execute_batch("DROP TRIGGER log_full;")
+            .unwrap();
+        assert_eq!(guard.act(id, action, nonce, &signature, at(4)), Ok(()));
+        assert_eq!(guard.paused(), Ok(None));
+
+        let other = TempDir::new();
+        let mut empty = guard_in(&other, 2);
+        empty
+            .db
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER log_full BEFORE INSERT ON log \
+                 BEGIN SELECT RAISE(ABORT, 'full'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            empty.enroll_from_terminal(device.key.as_bytes(), at(0)),
+            Err(Denied::Storage)
+        );
+        assert_eq!(empty.device(id), Ok(None), "enrolled without a record");
+    }
+
+    /// Someone with the database file changes an old record. The device that
+    /// had seen it finds out when it reads on from the point it remembers.
+    #[test]
+    fn a_rewritten_log_does_not_continue_from_a_remembered_point() {
+        let dir = TempDir::new();
+        let (mut guard, device) = with_device(&dir);
+        let first = guard.pause(at(1)).unwrap();
+        sign_and_act(&mut guard, &device, Action::Resume { pause: first }, at(2)).unwrap();
+        let seen = guard.log_after(0).unwrap();
+        let remembered = (seen.len() as u64, log::chain_value(seen.last().unwrap()));
+
+        // Record 2 ("paused") is replaced, and its stored chain value with
+        // it, as someone who can write the file would do.
+        let forged = String::from_utf8(seen[1].clone())
+            .unwrap()
+            .replace("\"kind\":\"paused\"", "\"kind\":\"pausex\"");
+        assert_ne!(forged.as_bytes(), seen[1].as_slice());
+        guard
+            .db
+            .conn
+            .execute(
+                "UPDATE log SET record = ?1, chain = ?2 WHERE seq = 2",
+                rusqlite::params![
+                    forged.as_bytes(),
+                    log::chain_value(forged.as_bytes()).as_slice()
+                ],
+            )
+            .unwrap();
+        guard.pause(at(3)).unwrap();
+
+        // Read again from the start: broken at the record after the change.
+        let all = guard.log_after(0).unwrap();
+        assert_eq!(
+            log::verify(0, &log::GENESIS, &all),
+            Err(log::ChainError::Broken { index: 2 })
+        );
+        // Reading on from the remembered point: the new record still links
+        // to the old chain, so this alone shows nothing. The device must
+        // also keep, and compare, what it saw.
+        assert!(
+            log::verify(
+                remembered.0,
+                &remembered.1,
+                &guard.log_after(remembered.0).unwrap()
+            )
+            .is_ok()
+        );
+        assert_ne!(all[1], seen[1]);
     }
 }

@@ -37,9 +37,11 @@ not instructions for the Tovrel agent itself.
   the bytes a device signs, single-use nonces, its SQLite database, the
   device roster with the first device added from the host terminal, revoking
   a device, and pausing (no signature) and resuming (signed, bound to the
-  number of the pause). It has no interface to other services yet, and no
-  workspaces, actions, verdicts, approval cards, grants, pairing, sign-in or
-  activity log. It depends on `rusqlite` (with SQLite built in), `sha2` and
+  number of the pause). Each of these decisions is written to the activity
+  log, a chain of records, in the same transaction. It has no interface to
+  other services yet, and no workspaces, actions, verdicts, approval cards,
+  grants, pairing or sign-in. The log has no deletable content, retention or
+  file yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
   `p256`, as agreed with the maintainer; any further dependency there needs
   agreement first. It gets random bytes through a trait, so its tests are
   repeatable; don't add a random-number crate for that.

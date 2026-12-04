@@ -12,13 +12,15 @@
 //! - `message`: the bytes a device signs, built by the guard itself;
 //! - `nonce`: single-use numbers, in memory, on a monotonic clock;
 //! - `db`: the guard's SQLite database and its settings;
+//! - `log`: the activity log, a chain of records written with each decision;
 //! - `guard`: the device roster (first device from the host terminal),
 //!   revoking a device, pausing without a signature and resuming with one.
 //!
 //! Not here yet: workspaces and their states, actions and verdicts, approval
 //! cards and manifests, grants, pairing and adding a device by signature,
-//! sign-in, the activity log, the small separate store for pausing when the
-//! disk is full, and any interface to other services.
+//! sign-in, the rest of the activity log (content, retention, the file), the
+//! small separate store for pausing when the disk is full, and any interface
+//! to other services.
 
 #![forbid(unsafe_code)]
 
@@ -26,5 +28,6 @@ pub mod db;
 pub mod guard;
 pub mod ids;
 pub mod key;
+pub mod log;
 pub mod message;
 pub mod nonce;
