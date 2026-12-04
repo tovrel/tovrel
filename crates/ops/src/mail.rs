@@ -18,12 +18,16 @@
 //! - The local part is ASCII: the characters RFC 5322 allows in an atom,
 //!   with single dots between them. It is kept exactly as written; two
 //!   addresses that differ in the case of the local part are different.
-//! - The domain is written in lowercase ASCII letters, digits and hyphens,
-//!   in at least two labels. A domain with other letters is refused for
-//!   now: writing it in its ASCII form needs a table this crate doesn't
-//!   have. The caller lowercases a domain before submitting it.
+//! - The domain has at least two labels and is written the way it is shown:
+//!   lowercase, and with letters outside ASCII as themselves, not as
+//!   `xn--`. It must be exactly what converting it to its ASCII form and
+//!   back gives (UTS 46, strict), so a domain has one accepted writing; the
+//!   caller brings a domain into that form before submitting it. The ASCII
+//!   form is what delivery uses and what addresses are compared by.
 //! - The lengths are the ones mail transport sets (RFC 5321, 4.5.3.1): 64
-//!   bytes for the local part, 63 for a label, 255 for the domain.
+//!   bytes for the local part, and for the domain's ASCII form 63 for a
+//!   label and 253 in all (RFC 1035: 255 bytes as DNS carries a name, which
+//!   is 253 as it is written).
 //!
 //! **The subject** has no line break, no control character and no
 //! character that changes the direction of text.
@@ -48,8 +52,9 @@ const DEPTH: usize = 2;
 const LOCAL_MAX: usize = 64;
 /// The longest label of a domain (RFC 1035, 2.3.4).
 const LABEL_MAX: usize = 63;
-/// The longest domain (RFC 5321, 4.5.3.1.2).
-const DOMAIN_MAX: usize = 255;
+/// The longest domain as written: a name of 255 bytes in the form DNS
+/// carries it (RFC 1035, 2.3.4), less the first length byte and the root.
+const DOMAIN_MAX: usize = 253;
 /// The longest `Message-ID` that fits a header line (RFC 5322, 2.1.1: 998
 /// bytes, less the shortest folding before it).
 const MESSAGE_ID_MAX: usize = 997;
@@ -75,7 +80,10 @@ pub enum ParamError {
 
 /// A checked address.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Address(String);
+pub struct Address {
+    shown: String,
+    ascii: String,
+}
 
 /// Whether a byte may stand in an atom (RFC 5322, 3.2.3).
 fn is_atext(byte: u8) -> bool {
@@ -103,21 +111,48 @@ fn is_domain(text: &str) -> bool {
     text.len() <= DOMAIN_MAX && text.split('.').count() >= 2 && text.split('.').all(label)
 }
 
+/// The ASCII form of a domain that is written in its one accepted way.
+/// `None` for anything else: a domain that doesn't convert, one whose
+/// ASCII form isn't a plain host name, and any other writing of a good one
+/// (uppercase, `xn--`, letters that are not normalized, other kinds of dot).
+fn domain_ascii(text: &str) -> Option<String> {
+    let ascii = idna::domain_to_ascii_strict(text).ok()?;
+    if !is_domain(&ascii) {
+        return None;
+    }
+    let (shown, converted) = idna::domain_to_unicode(&ascii);
+    if converted.is_err() || shown != text {
+        return None;
+    }
+    Some(ascii)
+}
+
 impl Address {
     /// Checks an address. `None` unless it is in the accepted form.
     pub fn parse(text: &str) -> Option<Self> {
         // The last `@`: an atom can't hold one, so there must be exactly
         // one, which the check of the local part then confirms.
         let (local, domain) = text.rsplit_once('@')?;
-        if local.len() > LOCAL_MAX || !is_dot_atom(local) || !is_domain(domain) {
+        if local.len() > LOCAL_MAX || !is_dot_atom(local) {
             return None;
         }
-        Some(Self(text.to_owned()))
+        let ascii = domain_ascii(domain)?;
+        Some(Self {
+            shown: text.to_owned(),
+            ascii: format!("{local}@{ascii}"),
+        })
     }
 
-    /// The address as it is sent.
+    /// The address as it was submitted and as it is shown.
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.shown
+    }
+
+    /// The address with its domain in ASCII: what delivery uses, what is
+    /// shown next to the address when the two differ, and what addresses
+    /// are compared by.
+    pub fn ascii(&self) -> &str {
+        &self.ascii
     }
 }
 
@@ -354,7 +389,6 @@ mod tests {
             "user+tag@sub.example.co.uk",
             "A.b_c-d@example.com",
             "o'neil@example.com",
-            "x@xn--bcher-kva.example",
             "1@2.example",
         ];
         for address in accepted {
@@ -397,7 +431,6 @@ mod tests {
             "a@-example.com",
             "a@example-.com",
             "a@exa_mple.com",
-            "a@b\u{fc}cher.example",
             // Letters other than ASCII before the `@`.
             "b\u{fc}cher@example.com",
             "\u{202e}a@example.com",
@@ -430,6 +463,50 @@ mod tests {
     }
 
     #[test]
+    fn a_domain_in_other_letters_is_accepted_in_one_writing_only() {
+        let accepted = [
+            ("a@b\u{fc}cher.example", "a@xn--bcher-kva.example"),
+            ("a@\u{4f8b}\u{3048}.jp", "a@xn--r8jz45g.jp"),
+            (
+                "a@\u{645}\u{62b}\u{627}\u{644}.example",
+                "a@xn--mgbh0fb.example",
+            ),
+            ("a@example.com", "a@example.com"),
+        ];
+        for (shown, ascii) in accepted {
+            let address = Address::parse(shown).unwrap();
+            assert_eq!((address.as_str(), address.ascii()), (shown, ascii));
+        }
+        let refused = [
+            // The same domain written as `xn--`, in capitals, or with the
+            // letter taken apart into `u` and a combining mark.
+            "a@xn--bcher-kva.example",
+            "a@B\u{dc}CHER.example",
+            "a@bu\u{308}cher.example",
+            // Other kinds of dot and of letter that conversion would fold
+            // into an ordinary name.
+            "a@example\u{3002}com",
+            "a@\u{ff45}xample.com",
+            "a@exam\u{ad}ple.com",
+            // Labels that are not valid names.
+            "a@xn--a.example",
+            "a@xn--.example",
+            "a@ab--cd.example",
+            // Characters that change direction or join, and a space.
+            "a@exa\u{202e}mple.com",
+            "a@exa\u{200d}mple.com",
+            "a@exa mple.com",
+            // Mixed directions inside one label.
+            "a@\u{645}a.example",
+        ];
+        for address in refused {
+            assert!(Address::parse(address).is_none(), "{address:?}");
+        }
+        // The local part is still ASCII only.
+        assert!(Address::parse("b\u{fc}cher@b\u{fc}cher.example").is_none());
+    }
+
+    #[test]
     fn the_lengths_are_the_ones_mail_transport_sets() {
         let local = |n: usize| format!("{}@example.com", "a".repeat(n));
         assert!(Address::parse(&local(64)).is_some());
@@ -437,12 +514,12 @@ mod tests {
         let label = |n: usize| format!("a@{}.example", "b".repeat(n));
         assert!(Address::parse(&label(63)).is_some());
         assert!(Address::parse(&label(64)).is_none());
-        // Four labels of 63, 63, 63 and 61 with their dots: 253 and, one
-        // longer, 256 bytes of domain.
+        // Four labels of 63, 63, 63 and 61 with their dots: 253 bytes of
+        // domain, and one more is too long.
         let domain = |last: usize| format!("a@{0}.{0}.{0}.{1}", "b".repeat(63), "c".repeat(last));
-        assert!(Address::parse(&domain(63)).is_some());
-        assert_eq!(domain(63).len() - 2, 255);
-        assert!(Address::parse(&format!("{}.d", domain(63))).is_none());
+        assert!(Address::parse(&domain(61)).is_some());
+        assert_eq!(domain(61).len() - 2, 253);
+        assert!(Address::parse(&domain(62)).is_none());
     }
 
     #[test]

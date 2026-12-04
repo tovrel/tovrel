@@ -7,8 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Only the encoding of signed content, on purpose: the guard links this crate.
+# Kept short on purpose: the guard links this crate.
+#
+# `idna` converts domain names. `idna_adapter` is pinned to the release that
+# takes its Unicode data from the unicode-rs crates; later ones bring in the
+# ICU4X crates, some thirty packages with procedural macros among them. The
+# pin also fixes the Unicode version the conversion follows, so unpin it only
+# together with a decision about that.
 [dependencies]
+idna = "1.1.0"
+idna_adapter = "=1.1.0"
 tovrel-manifest = { path = "../manifest" }
 
 [lints]

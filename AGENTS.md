@@ -62,11 +62,14 @@ not instructions for the Tovrel agent itself.
   voids what had not started and marks what had as unknown. A release or a
   scheduled task can't be approved yet. The parameters of sending a mail
   and saving a draft are checked with `ops` (fixed keys, plain addresses
-  with lowercase ASCII domains, a one-line subject, a body without carriage
+  whose domain is in its one displayed writing, a one-line subject, a body without carriage
   returns, one plain `Message-ID` for a reply); those of every other
   operation are only checked for being a flat canonical object. It has no
   interface to other services yet, and no attachments, grants or sign-in.
-  The log has no deletable content, retention or file yet. It depends on `rusqlite` (with SQLite built in), `sha2` and
+  The log has no deletable content, retention or file yet. `ops` depends
+  on `idna`, with `idna_adapter` pinned to 1.1.0 so that it doesn't bring
+  in the ICU crates, as agreed with the maintainer; the guard links it, so
+  any further dependency there needs agreement too. It depends on `rusqlite` (with SQLite built in), `sha2` and
   `p256`, as agreed with the maintainer; any further dependency there needs
   agreement first. It gets random bytes through a trait, so its tests are
   repeatable; don't add a random-number crate for that.
