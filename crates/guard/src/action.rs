@@ -52,10 +52,11 @@ use tovrel_manifest::{Value, encode};
 
 use crate::attachment::{self, Listed};
 use crate::connection::{self, Kind};
+use crate::grant;
 use crate::guard::{Denied, Entropy, Guard, Now};
 use crate::ids::{
-    ActionId, AttachmentId, CallId, CardId, CheckId, ConnectionId, Nonce, ReceiptId, StartId,
-    WorkspaceId,
+    ActionId, AttachmentId, CallId, CardId, CheckId, ConnectionId, ExternalId, MailId, Nonce,
+    ReceiptId, StartId, WorkspaceId,
 };
 use crate::log::{self, Entry};
 use crate::workspace::{self, State};
@@ -450,6 +451,17 @@ pub enum Verdict {
     NeedsPrivate,
     /// Refused.
     Denied(Reason),
+    /// A grant allows it: this external operation was created and waits to
+    /// start. Nobody was asked.
+    Allowed {
+        /// The external operation.
+        external: ExternalId,
+    },
+    /// A grant would allow it, but outside content the workspace depends on
+    /// is still being checked. Nothing was stored: submit it again once the
+    /// checks are done. If a check can't run, its failure is reported and
+    /// the answer becomes a card.
+    WaitForCheck,
     /// A person has to decide. The card may be one that existed already,
     /// and may have been decided since.
     Ask {
@@ -591,6 +603,7 @@ pub(crate) fn clear_workspace(
         [workspace.as_bytes().as_slice()],
     )?;
     attachment::clear_workspace(conn, workspace)?;
+    grant::clear_workspace(conn, workspace)?;
     crate::check::clear_workspace(conn, workspace, now)?;
     conn.execute(
         "UPDATE actions SET params = NULL, fingerprint = NULL WHERE workspace = ?1",
@@ -676,10 +689,20 @@ impl<E: Entropy> Guard<E> {
             return Ok(Verdict::Denied(Reason::Paused));
         }
         if let Some((action, _)) = earlier {
-            let card = card_of(&tx, "action", &action)?.ok_or(Denied::Storage)?;
-            return Ok(Verdict::Ask {
-                card: card.id,
-                state: card.state,
+            if let Some(card) = card_of(&tx, "action", &action)? {
+                return Ok(Verdict::Ask {
+                    card: card.id,
+                    state: card.state,
+                });
+            }
+            // No card: a grant allowed it.
+            let external: Vec<u8> = tx.query_row(
+                "SELECT id FROM externals WHERE action = ?1",
+                [&action],
+                |row| row.get(0),
+            )?;
+            return Ok(Verdict::Allowed {
+                external: ExternalId::from_bytes(id16(external)?),
             });
         }
 
@@ -745,7 +768,8 @@ impl<E: Entropy> Guard<E> {
             | Category::Schedule => {}
         }
 
-        // 5. A person has to decide. There are no grants yet.
+        // A program in the workspace can't ask a person, and no grant it
+        // could use exists yet.
         match source {
             Source::Model => {}
             Source::Script => return Ok(Verdict::Denied(Reason::ScriptMayNot)),
@@ -772,6 +796,54 @@ impl<E: Entropy> Guard<E> {
         if already_attached {
             return Ok(Verdict::Denied(Reason::BadAttachment));
         }
+
+        // 7. A grant may allow it without asking.
+        if let Some(id) = connection {
+            match grant::try_reply(&tx, workspace, id, operation, params, &listed)? {
+                grant::Use::Allowed(fit) => {
+                    let mut action = [0u8; 16];
+                    let mut external = [0u8; 16];
+                    if !self.entropy.fill(&mut action) || !self.entropy.fill(&mut external) {
+                        return Err(Denied::NoEntropy);
+                    }
+                    let action = ActionId::from_bytes(action);
+                    let external = ExternalId::from_bytes(external);
+                    tx.execute(
+                        "INSERT INTO actions \
+                         (id, workspace, call, connection, operation, source, params, fingerprint, \
+                          created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        rusqlite::params![
+                            action.as_bytes().as_slice(),
+                            workspace.as_bytes().as_slice(),
+                            call.as_bytes().as_slice(),
+                            id.as_bytes().as_slice(),
+                            operation.name(),
+                            source.code(),
+                            params,
+                            print.as_slice(),
+                            now.unix_seconds
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO externals (id, action, grant_id, auto_reply, state, created_at) \
+                         VALUES (?1, ?2, ?3, 1, 0, ?4)",
+                        rusqlite::params![
+                            external.as_bytes().as_slice(),
+                            action.as_bytes().as_slice(),
+                            fit.grant.as_bytes().as_slice(),
+                            now.unix_seconds
+                        ],
+                    )?;
+                    grant::record_use(&tx, &fit, external, workspace, now)?;
+                    tx.commit()?;
+                    return Ok(Verdict::Allowed { external });
+                }
+                grant::Use::Wait => return Ok(Verdict::WaitForCheck),
+                grant::Use::Ask | grant::Use::NotApplicable => {}
+            }
+        }
+
+        // 8. A person decides.
         let mut action = [0u8; 16];
         let mut card = [0u8; 16];
         if !self.entropy.fill(&mut action) || !self.entropy.fill(&mut card) {
@@ -849,7 +921,8 @@ impl<E: Entropy> Guard<E> {
 
     /// Uses a receipt up. The service that is about to read presents the
     /// receipt with the connection, the operation and the fingerprint it
-    /// computed from the parameters it was given. Whatever the outcome, the
+    /// computed from the parameters it was given, and, for a read of one
+    /// mail, that mail's identifier (`None` for a search or a list). Whatever the outcome, the
     /// receipt can't be presented again.
     pub fn redeem_receipt(
         &mut self,
@@ -857,6 +930,7 @@ impl<E: Entropy> Guard<E> {
         connection: ConnectionId,
         operation: Operation,
         fingerprint: [u8; 32],
+        mail: Option<MailId>,
         now: Now,
     ) -> Result<ReadPermit, Denied> {
         let issued = self.receipts.remove(&receipt).ok_or(Denied::BadReceipt)?;
@@ -876,6 +950,9 @@ impl<E: Entropy> Guard<E> {
                 return Err(Denied::WrongConnectionState);
             }
         }
+        // A workspace made for one mail that reads anything but that mail
+        // has used other private content, from now on.
+        self.note_read(issued.workspace, connection, mail, now)?;
         // What is about to be read is outside content: it is registered,
         // and with that the workspace's grants are off, before it is read.
         let check = self.register_content(issued.workspace, now)?;
@@ -996,7 +1073,11 @@ pub(crate) mod tests {
     pub(crate) fn card_in(verdict: Verdict) -> CardId {
         match verdict {
             Verdict::Ask { card, .. } => card,
-            Verdict::Read(_) | Verdict::NeedsPrivate | Verdict::Denied(_) => {
+            Verdict::Read(_)
+            | Verdict::NeedsPrivate
+            | Verdict::Denied(_)
+            | Verdict::Allowed { .. }
+            | Verdict::WaitForCheck => {
                 panic!("not a card: {verdict:?}")
             }
         }
@@ -1005,7 +1086,11 @@ pub(crate) mod tests {
     fn receipt_in(verdict: Verdict) -> ReceiptId {
         match verdict {
             Verdict::Read(receipt) => receipt.id(),
-            Verdict::Ask { .. } | Verdict::NeedsPrivate | Verdict::Denied(_) => {
+            Verdict::Ask { .. }
+            | Verdict::NeedsPrivate
+            | Verdict::Denied(_)
+            | Verdict::Allowed { .. }
+            | Verdict::WaitForCheck => {
                 panic!("not a receipt: {verdict:?}")
             }
         }
@@ -1096,11 +1181,11 @@ pub(crate) mod tests {
 
         let receipt = receipt_in(guard.submit_action(&read, at(4)).unwrap());
         let permit = guard
-            .redeem_receipt(receipt, mail, Operation::MailRead, print, at(4))
+            .redeem_receipt(receipt, mail, Operation::MailRead, print, None, at(4))
             .unwrap();
         assert_eq!((permit.workspace(), permit.connection()), (WS, mail));
         assert_eq!(
-            guard.redeem_receipt(receipt, mail, Operation::MailRead, print, at(4)),
+            guard.redeem_receipt(receipt, mail, Operation::MailRead, print, None, at(4)),
             Err(Denied::BadReceipt)
         );
 
@@ -1114,16 +1199,16 @@ pub(crate) mod tests {
         // connection, it is refused, and it is used up by the attempt.
         let other = fingerprint(Some(mail), Operation::MailRead, br#"{"mail":"0012"}"#);
         assert_eq!(
-            guard.redeem_receipt(again, mail, Operation::MailRead, other, at(5)),
+            guard.redeem_receipt(again, mail, Operation::MailRead, other, None, at(5)),
             Err(Denied::BadReceipt)
         );
         assert_eq!(
-            guard.redeem_receipt(again, mail, Operation::MailRead, print, at(5)),
+            guard.redeem_receipt(again, mail, Operation::MailRead, print, None, at(5)),
             Err(Denied::BadReceipt)
         );
         let third = receipt_in(guard.submit_action(&read, at(6)).unwrap());
         assert_eq!(
-            guard.redeem_receipt(third, mail, Operation::MailSearch, print, at(6)),
+            guard.redeem_receipt(third, mail, Operation::MailSearch, print, None, at(6)),
             Err(Denied::BadReceipt)
         );
         // A number nobody was given.
@@ -1133,6 +1218,7 @@ pub(crate) mod tests {
                 mail,
                 Operation::MailRead,
                 print,
+                None,
                 at(6)
             ),
             Err(Denied::BadReceipt)
@@ -1146,7 +1232,7 @@ pub(crate) mod tests {
         let read = submission(1, Some(mail), Operation::MailRead, READ);
         let print = fingerprint(Some(mail), Operation::MailRead, READ);
         let redeem = |guard: &mut Guard<Counter>, receipt, seconds| {
-            guard.redeem_receipt(receipt, mail, Operation::MailRead, print, at(seconds))
+            guard.redeem_receipt(receipt, mail, Operation::MailRead, print, None, at(seconds))
         };
 
         // Its time passes.
@@ -1576,7 +1662,7 @@ pub(crate) mod tests {
         // Its receipt went with it.
         let read_print = fingerprint(Some(mail), Operation::MailRead, READ);
         assert_eq!(
-            guard.redeem_receipt(receipt, mail, Operation::MailRead, read_print, at(6)),
+            guard.redeem_receipt(receipt, mail, Operation::MailRead, read_print, None, at(6)),
             Err(Denied::BadReceipt)
         );
         // A withdrawn card stays withdrawn, whatever is tried.

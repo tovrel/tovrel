@@ -168,6 +168,18 @@ id_type!(
     SnapshotId,
     16
 );
+id_type!(
+    /// Identifies a grant: a standing permission to act without asking.
+    GrantId,
+    16
+);
+id_type!(
+    /// Identifies a mail. The host makes it; it stands for the connection,
+    /// folder, `UIDVALIDITY`, UID and `Message-ID` of one mail, and the agent
+    /// can't compose one.
+    MailId,
+    16
+);
 
 impl DeviceId {
     /// The identifier of the device with this public key.

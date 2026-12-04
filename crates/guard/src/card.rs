@@ -12,7 +12,9 @@
 //! - the workspace and its state, the operation, the connection if there is
 //!   one, and the action's fingerprint;
 //! - `content`: the parameters themselves;
-//! - `attachments`: every attachment's name, size and SHA-256, in order.
+//! - `attachments`: every attachment's name, size and SHA-256, in order;
+//! - `offers`: the grants the user may create from this card once it is
+//!   approved, each with its number, kind, address and scope.
 //!
 //! **A decision** is a device's signature over the card, the SHA-256 of the
 //! manifest, and "approve" or "reject", under the card's nonce. The guard
@@ -113,6 +115,12 @@ pub(crate) fn manifest(shown: &Shown<'_>) -> Option<Vec<u8>> {
     // Always there, also when it is empty: every attachment is shown, and
     // so is the fact that there is none.
     put("attachments", attachment::list_value(shown.attachments)?)?;
+    // What approving this card would let the user grant afterwards, with a
+    // separate signature. Always there; usually empty.
+    put(
+        "offers",
+        crate::grant::offers(shown.operation, shown.params, shown.attachments)?,
+    )?;
     Some(encode(&Value::Object(object)))
 }
 
@@ -438,7 +446,7 @@ pub(crate) mod tests {
     use crate::action::{Verdict, fingerprint};
     use crate::connection::tests::sign_and_act;
     use crate::db::tests::TempDir;
-    use crate::external::ExternalState;
+    use crate::external::{Basis, ExternalState};
     use crate::guard::tests::{Counter, at, reopen};
     use crate::key::tests::TestDevice;
     use crate::message::Action;
@@ -497,7 +505,7 @@ pub(crate) mod tests {
         assert_eq!(
             text,
             format!(
-                "{{\"attachments\":[],\"card\":\"{}\",\"connection\":\"{}\",\"content\":{},\"created_at\":1796000000,\"fingerprint\":\"{}\",\"instance\":\"{}\",\"nonce\":\"{}\",\"operation\":\"mail.send\",\"purpose\":\"{PRODUCT_ID}/card/v1\",\"salt\":\"{}\",\"workspace\":\"{}\",\"workspace_state\":\"private\"}}",
+                "{{\"attachments\":[],\"card\":\"{}\",\"connection\":\"{}\",\"content\":{},\"created_at\":1796000000,\"fingerprint\":\"{}\",\"instance\":\"{}\",\"nonce\":\"{}\",\"offers\":[],\"operation\":\"mail.send\",\"purpose\":\"{PRODUCT_ID}/card/v1\",\"salt\":\"{}\",\"workspace\":\"{}\",\"workspace_state\":\"private\"}}",
                 "22".repeat(16),
                 "66".repeat(16),
                 String::from_utf8_lossy(SEND),
@@ -585,7 +593,10 @@ pub(crate) mod tests {
         };
         assert_eq!(state(&guard, card), CardState::Approved);
         let kept = guard.external(external).unwrap().unwrap();
-        assert_eq!((kept.card, kept.state), (card, ExternalState::Waiting));
+        assert_eq!(
+            (kept.basis, kept.state),
+            (Basis::Card(card), ExternalState::Waiting)
+        );
         assert_eq!(kept.action, guard.card(card).unwrap().unwrap().action);
 
         // The same approval again, the other form of the signature, and

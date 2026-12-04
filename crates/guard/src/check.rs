@@ -37,7 +37,7 @@
 //! never run are marked "can't be checked": the content is about to be
 //! gone, and others may still depend on it.
 //!
-//! Not here yet: grants themselves; telling the checker when to check at
+//! Not here yet: telling the checker when to check at
 //! once and when registering is enough; grouping content into one check
 //! (each piece has its own, which gives the same answers and more rows);
 //! and who may report a result. The service that reports results can forge
@@ -254,6 +254,45 @@ fn register(
     Ok(())
 }
 
+/// The grant state of a workspace, read inside the caller's transaction.
+pub(crate) fn state_of(
+    conn: &rusqlite::Connection,
+    workspace: WorkspaceId,
+) -> Result<GrantState, Denied> {
+    let worst: Option<i64> = conn.query_row(
+        &format!(
+            "SELECT max(CASE state WHEN 2 THEN 3 WHEN 3 THEN 2 WHEN 0 THEN 1 ELSE 0 END) \
+             FROM checks WHERE id IN ({DEPENDS_ON})"
+        ),
+        [workspace.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    Ok(match worst {
+        None | Some(0) => GrantState::Usable,
+        Some(1) => GrantState::Waiting,
+        Some(2) => GrantState::Uncheckable,
+        Some(3) => GrantState::Suspected,
+        Some(_) => return Err(Denied::Storage),
+    })
+}
+
+/// Whether an unchecked check the workspace depends on has had a failed
+/// attempt: then waiting for it may not end, and asking is the answer.
+pub(crate) fn any_failed(
+    conn: &rusqlite::Connection,
+    workspace: WorkspaceId,
+) -> Result<bool, Denied> {
+    let failed: i64 = conn.query_row(
+        &format!(
+            "SELECT count(*) FROM checks WHERE state = 0 AND failed = 1 \
+             AND id IN ({DEPENDS_ON})"
+        ),
+        [workspace.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    Ok(failed != 0)
+}
+
 /// Every check a workspace depends on: its own and those of the snapshots
 /// it was given. One level: a snapshot holds its checks flattened.
 const DEPENDS_ON: &str = "SELECT check_id FROM workspace_checks WHERE workspace = ?1 \
@@ -368,21 +407,7 @@ impl<E: Entropy> Guard<E> {
     /// was given.
     pub fn grant_state(&self, workspace: WorkspaceId) -> Result<GrantState, Denied> {
         workspace::live_state(&self.db.conn, workspace)?;
-        let worst: Option<i64> = self.db.conn.query_row(
-            &format!(
-                "SELECT max(CASE state WHEN 2 THEN 3 WHEN 3 THEN 2 WHEN 0 THEN 1 ELSE 0 END) \
-                 FROM checks WHERE id IN ({DEPENDS_ON})"
-            ),
-            [workspace.as_bytes().as_slice()],
-            |row| row.get(0),
-        )?;
-        Ok(match worst {
-            None | Some(0) => GrantState::Usable,
-            Some(1) => GrantState::Waiting,
-            Some(2) => GrantState::Uncheckable,
-            Some(3) => GrantState::Suspected,
-            Some(_) => return Err(Denied::Storage),
-        })
+        state_of(&self.db.conn, workspace)
     }
 
     /// Records what `source` depends on right now, for something it saves
@@ -822,7 +847,7 @@ mod tests {
         assert_eq!(guard.grant_state(WS), Ok(GrantState::Usable));
         let print = fingerprint(Some(mail), Operation::MailRead, br#"{"mail":"0011"}"#);
         let permit = guard
-            .redeem_receipt(receipt.id(), mail, Operation::MailRead, print, at(4))
+            .redeem_receipt(receipt.id(), mail, Operation::MailRead, print, None, at(4))
             .unwrap();
         assert_eq!(guard.grant_state(WS), Ok(GrantState::Waiting));
         let check = guard.check(permit.check()).unwrap().unwrap();

@@ -29,7 +29,7 @@ use crate::attachment::Upload;
 use crate::commit;
 use crate::connection::{self, Change, PendingConnection};
 use crate::db::{Db, DbError};
-use crate::ids::{AttachmentId, DeviceId, InstanceId, Nonce, ReceiptId};
+use crate::ids::{AttachmentId, DeviceId, GrantId, InstanceId, Nonce, ReceiptId};
 use crate::key::{DeviceKey, SIGNATURE_LEN};
 use crate::log::{self, Entry, Signed};
 use crate::message::Action;
@@ -147,6 +147,23 @@ pub enum Denied {
     /// The external operation is not in the state this needs. One that was
     /// started is never started again.
     WrongExternalState,
+    /// No grant has this identifier.
+    UnknownGrant,
+    /// The grant has been revoked.
+    GrantRevoked,
+    /// A grant for this already exists: the card made one, or one is in
+    /// force for the address.
+    GrantExists,
+    /// The card doesn't offer this, or its manifest is gone.
+    NotOffered,
+    /// The card was not approved.
+    CardNotApproved,
+    /// The grant can't be narrowed further.
+    AlreadyNarrow,
+    /// No mail was reported under this identifier.
+    UnknownMail,
+    /// The mail has its workspace already.
+    MailTaken,
     /// No check has this identifier.
     UnknownCheck,
     /// The check is not in the state this needs.
@@ -219,6 +236,14 @@ impl core::fmt::Display for Denied {
             Self::ChangedTimer => "scheduled task has other settings now",
             Self::UnknownExternal => "unknown external operation",
             Self::WrongExternalState => "external operation is not in the required state",
+            Self::UnknownGrant => "unknown grant",
+            Self::GrantRevoked => "grant is revoked",
+            Self::GrantExists => "such a grant exists already",
+            Self::NotOffered => "the card does not offer this",
+            Self::CardNotApproved => "card was not approved",
+            Self::AlreadyNarrow => "grant is already as narrow as it gets",
+            Self::UnknownMail => "unknown mail",
+            Self::MailTaken => "the mail has its workspace already",
             Self::UnknownCheck => "unknown check",
             Self::WrongCheckState => "check is not in the required state",
             Self::ChangedContent => "not the content this check is about",
@@ -539,6 +564,13 @@ impl<E: Entropy> Guard<E> {
             Action::AllowFailedCheck { check, content } => {
                 crate::check::fits(conn, check, content, true)
             }
+            Action::CreateGrant {
+                card,
+                manifest,
+                option,
+            } => crate::grant::fits_create(conn, card, manifest, option).map(|_| ()),
+            Action::NarrowGrant { grant } => crate::grant::fits_narrow(conn, grant),
+            Action::RevokeGrant { grant } => crate::grant::fits_revoke(conn, grant),
         }
     }
 
@@ -558,7 +590,10 @@ impl<E: Entropy> Guard<E> {
             | Action::DisableConnection { .. }
             | Action::DeleteConnection { .. }
             | Action::ConfirmFalseAlarm { .. }
-            | Action::AllowFailedCheck { .. } => self.issue(device, action, now),
+            | Action::AllowFailedCheck { .. }
+            | Action::CreateGrant { .. }
+            | Action::NarrowGrant { .. }
+            | Action::RevokeGrant { .. } => self.issue(device, action, now),
             // The guard has to be given the name, or the settings, first.
             Action::AddDevice { .. } | Action::CreateConnection { .. } => Err(Denied::NeedsContent),
         }
@@ -629,7 +664,10 @@ impl<E: Entropy> Guard<E> {
             | Action::DisableConnection { .. }
             | Action::DeleteConnection { .. }
             | Action::ConfirmFalseAlarm { .. }
-            | Action::AllowFailedCheck { .. } => None,
+            | Action::AllowFailedCheck { .. }
+            | Action::CreateGrant { .. }
+            | Action::NarrowGrant { .. }
+            | Action::RevokeGrant { .. } => None,
         };
         // For a new connection: the settings and salt the guard stored when
         // it made the offer, checked the same way.
@@ -651,8 +689,20 @@ impl<E: Entropy> Guard<E> {
             | Action::DisableConnection { .. }
             | Action::DeleteConnection { .. }
             | Action::ConfirmFalseAlarm { .. }
-            | Action::AllowFailedCheck { .. } => None,
+            | Action::AllowFailedCheck { .. }
+            | Action::CreateGrant { .. }
+            | Action::NarrowGrant { .. }
+            | Action::RevokeGrant { .. } => None,
         };
+
+        // A new grant's identifier.
+        let mut fresh = [0u8; 16];
+        if let Action::CreateGrant { .. } = action
+            && !self.entropy.fill(&mut fresh)
+        {
+            return Err(Denied::NoEntropy);
+        }
+        let fresh = GrantId::from_bytes(fresh);
 
         let tx = self
             .db
@@ -707,6 +757,15 @@ impl<E: Entropy> Guard<E> {
             Action::ConfirmFalseAlarm { check, .. } | Action::AllowFailedCheck { check, .. } => {
                 crate::check::clear(&tx, check)?;
             }
+            Action::CreateGrant {
+                card,
+                manifest,
+                option,
+            } => {
+                crate::grant::create(&tx, fresh, card, manifest, option, now)?;
+            }
+            Action::NarrowGrant { grant } => crate::grant::narrow(&tx, grant)?,
+            Action::RevokeGrant { grant } => crate::grant::revoke(&tx, grant, now)?,
         }
         let signed = Signed {
             device,
@@ -735,6 +794,13 @@ impl<E: Entropy> Guard<E> {
             }
             Action::ConfirmFalseAlarm { check, .. } => Entry::FalseAlarmConfirmed { check, signed },
             Action::AllowFailedCheck { check, .. } => Entry::FailedCheckAllowed { check, signed },
+            Action::CreateGrant { card, .. } => Entry::GrantCreated {
+                grant: fresh,
+                card,
+                signed,
+            },
+            Action::NarrowGrant { grant } => Entry::GrantNarrowed { grant, signed },
+            Action::RevokeGrant { grant } => Entry::GrantRevoked { grant, signed },
         };
         log::append(&tx, now.unix_seconds, &entry)?;
         tx.execute(

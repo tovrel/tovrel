@@ -38,8 +38,8 @@ use sha2::{Digest, Sha256};
 use tovrel_manifest::{Int, Key, Value, decode, encode};
 
 use crate::ids::{
-    ActionId, CardId, CheckId, ConnectionId, DeviceId, ExternalId, ReleaseId, StartId, SwitchId,
-    TimerId, WorkspaceId,
+    ActionId, CardId, CheckId, ConnectionId, DeviceId, ExternalId, GrantId, ReleaseId, StartId,
+    SwitchId, TimerId, WorkspaceId,
 };
 use crate::workspace::{Origin, State};
 
@@ -238,6 +238,53 @@ pub enum Entry {
         /// The agreement of the device that allowed it.
         signed: Signed,
     },
+    /// A grant was created from an approved card.
+    GrantCreated {
+        /// The grant.
+        grant: GrantId,
+        /// The card that offered it.
+        card: CardId,
+        /// The agreement of the device that created it.
+        signed: Signed,
+    },
+    /// A grant was narrowed to the mail that triggered each reply.
+    GrantNarrowed {
+        /// The grant.
+        grant: GrantId,
+        /// The agreement of the device that narrowed it.
+        signed: Signed,
+    },
+    /// A grant was revoked.
+    GrantRevoked {
+        /// The grant.
+        grant: GrantId,
+        /// The agreement of the device that revoked it.
+        signed: Signed,
+    },
+    /// A grant allowed an external operation without asking.
+    GrantUsed {
+        /// The grant.
+        grant: GrantId,
+        /// The external operation.
+        external: ExternalId,
+        /// The workspace that asked.
+        workspace: WorkspaceId,
+    },
+    /// A private workspace was made for one new mail.
+    MailWorkspaceRegistered {
+        /// The workspace.
+        workspace: WorkspaceId,
+    },
+    /// A workspace made for one mail was given other private content.
+    OtherContentUsed {
+        /// The workspace.
+        workspace: WorkspaceId,
+    },
+    /// The user opened an automatic reply in full.
+    AutoReplySeen {
+        /// The external operation that sent it.
+        external: ExternalId,
+    },
     /// A release was approved. One open workspace can be created from it.
     ReleaseApproved {
         /// The card.
@@ -431,6 +478,45 @@ fn record_bytes(seq: u64, prev: &[u8; 32], at: i64, entry: &Entry) -> Option<Vec
         Entry::FailedCheckAllowed { check, signed } => {
             put("check", Value::Str(check.to_string()))?;
             ("failed-check-allowed", Some(signed))
+        }
+        Entry::GrantCreated {
+            grant,
+            card,
+            signed,
+        } => {
+            put("grant", Value::Str(grant.to_string()))?;
+            put("card", Value::Str(card.to_string()))?;
+            ("grant-created", Some(signed))
+        }
+        Entry::GrantNarrowed { grant, signed } => {
+            put("grant", Value::Str(grant.to_string()))?;
+            ("grant-narrowed", Some(signed))
+        }
+        Entry::GrantRevoked { grant, signed } => {
+            put("grant", Value::Str(grant.to_string()))?;
+            ("grant-revoked", Some(signed))
+        }
+        Entry::GrantUsed {
+            grant,
+            external,
+            workspace,
+        } => {
+            put("grant", Value::Str(grant.to_string()))?;
+            put("external", Value::Str(external.to_string()))?;
+            put("workspace", Value::Str(workspace.to_string()))?;
+            ("grant-used", None)
+        }
+        Entry::MailWorkspaceRegistered { workspace } => {
+            put("workspace", Value::Str(workspace.to_string()))?;
+            ("mail-workspace-registered", None)
+        }
+        Entry::OtherContentUsed { workspace } => {
+            put("workspace", Value::Str(workspace.to_string()))?;
+            ("other-content-used", None)
+        }
+        Entry::AutoReplySeen { external } => {
+            put("external", Value::Str(external.to_string()))?;
+            ("auto-reply-seen", None)
         }
         Entry::ReleaseApproved {
             card,

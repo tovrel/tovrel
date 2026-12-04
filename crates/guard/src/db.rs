@@ -195,8 +195,12 @@ END;
 CREATE TABLE externals (
     id         BLOB PRIMARY KEY CHECK (length(id) = 16),
     action     BLOB NOT NULL REFERENCES actions (id),
-    -- The card whose approval it rests on. One approval, one operation.
-    card       BLOB NOT NULL UNIQUE REFERENCES cards (id),
+    -- What it rests on: a card's approval, or a grant. One approval, one
+    -- operation; a grant's use is recorded with the mail it answers.
+    card       BLOB UNIQUE REFERENCES cards (id),
+    grant_id   BLOB REFERENCES grants (id),
+    -- 1 for a reply sent under a grant: it carries Auto-Submitted.
+    auto_reply INTEGER NOT NULL DEFAULT 0 CHECK (auto_reply IN (0, 1)),
     -- 0 waiting to start, 1 started, 2 done, 3 failed (it did not happen),
     -- 4 outcome unknown, 5 void (it never started).
     state      INTEGER NOT NULL CHECK (state BETWEEN 0 AND 5),
@@ -204,7 +208,9 @@ CREATE TABLE externals (
     started_at INTEGER,
     closed_at  INTEGER,
     CHECK ((state IN (0, 5)) = (started_at IS NULL)),
-    CHECK ((state IN (0, 1)) = (closed_at IS NULL))
+    CHECK ((state IN (0, 1)) = (closed_at IS NULL)),
+    CHECK ((card IS NULL) <> (grant_id IS NULL)),
+    CHECK (auto_reply = 0 OR grant_id IS NOT NULL)
 ) STRICT;
 
 -- At most once, kept by the database too: an operation starts only from
@@ -360,6 +366,91 @@ CREATE TABLE workspace_snapshots (
     snapshot  BLOB NOT NULL REFERENCES snapshots (id),
     PRIMARY KEY (workspace, snapshot)
 ) STRICT, WITHOUT ROWID;
+
+-- Grants. So far only one kind: reply once to each new mail from one
+-- address. A row stays after it is revoked; the card that made it can't
+-- make another.
+CREATE TABLE grants (
+    id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+    -- 0 reply.
+    kind       INTEGER NOT NULL CHECK (kind = 0),
+    connection BLOB NOT NULL REFERENCES connections (id),
+    -- The address, with its domain in ASCII.
+    address    TEXT NOT NULL,
+    -- 0 only the mail that triggered the reply, 1 other private content too.
+    scope      INTEGER NOT NULL CHECK (scope IN (0, 1)),
+    card       BLOB NOT NULL UNIQUE REFERENCES cards (id),
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER
+) STRICT;
+
+-- At most one reply grant in force per address and connection.
+CREATE UNIQUE INDEX one_grant_per_address
+ON grants (connection, address) WHERE revoked_at IS NULL;
+
+-- A grant only ever narrows, and a revoked one stays revoked.
+CREATE TRIGGER grant_only_narrows
+BEFORE UPDATE ON grants
+WHEN NEW.scope > OLD.scope
+    OR (OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS NOT OLD.revoked_at)
+    OR NEW.kind IS NOT OLD.kind
+    OR NEW.connection IS NOT OLD.connection
+    OR NEW.address IS NOT OLD.address
+    OR NEW.card IS NOT OLD.card
+BEGIN
+    SELECT RAISE(ABORT, 'a grant only narrows or is revoked');
+END;
+
+-- New mail the mail connector reported, and the private workspace made for
+-- each.
+CREATE TABLE mails (
+    connection BLOB NOT NULL REFERENCES connections (id),
+    mail       BLOB NOT NULL CHECK (length(mail) = 16),
+    -- Set only when the mail may get an automatic reply: the grant in force
+    -- when it arrived, its scope then, and the mail's Message-ID and sender
+    -- (domain in ASCII). Message-ID and sender go with the workspace.
+    grant_id   BLOB REFERENCES grants (id),
+    scope      INTEGER CHECK (scope IS NULL OR scope IN (0, 1)),
+    message_id TEXT,
+    sender     TEXT,
+    -- The one workspace made for this mail.
+    workspace  BLOB UNIQUE REFERENCES workspaces (id),
+    -- 1 once that workspace was given other private content. Never undone.
+    used_other INTEGER NOT NULL DEFAULT 0 CHECK (used_other IN (0, 1)),
+    -- The automatic reply that used the mail's one chance.
+    external   BLOB UNIQUE REFERENCES externals (id),
+    -- 1 when the chance can no longer be used: revoked, or the workspace
+    -- deleted before it was used.
+    void       INTEGER NOT NULL DEFAULT 0 CHECK (void IN (0, 1)),
+    reported_at INTEGER NOT NULL,
+    PRIMARY KEY (connection, mail),
+    CHECK ((grant_id IS NULL) = (scope IS NULL))
+) STRICT, WITHOUT ROWID;
+
+-- One Message-ID gets at most one chance on a connection, however many
+-- mails carry it.
+CREATE UNIQUE INDEX one_chance_per_message_id
+ON mails (connection, message_id) WHERE grant_id IS NOT NULL;
+
+CREATE TRIGGER mail_chance_is_used_once
+BEFORE UPDATE ON mails
+WHEN (OLD.used_other = 1 AND NEW.used_other = 0)
+    OR (OLD.void = 1 AND NEW.void = 0)
+    OR (OLD.external IS NOT NULL AND NEW.external IS NOT OLD.external)
+    OR (OLD.workspace IS NOT NULL AND NEW.workspace IS NOT OLD.workspace)
+    OR NEW.grant_id IS NOT OLD.grant_id
+    OR NEW.scope IS NOT OLD.scope
+BEGIN
+    SELECT RAISE(ABORT, 'a mail gets one chance at an automatic reply');
+END;
+
+-- Automatic replies, and whether the user has opened each in full.
+CREATE TABLE auto_replies (
+    external   BLOB PRIMARY KEY REFERENCES externals (id),
+    connection BLOB NOT NULL REFERENCES connections (id),
+    address    TEXT NOT NULL,
+    seen_at    INTEGER
+) STRICT;
 
 -- The activity log. Records are only ever added. `record` is the canonical
 -- bytes of one record, `chain` their SHA-256.
