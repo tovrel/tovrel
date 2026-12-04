@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/brand",
+    "crates/launch-wire",
+    "crates/launch",
+    "crates/manifest",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+wildcard_enum_match_arm = "deny"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"

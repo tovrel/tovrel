@@ -5,13 +5,70 @@ not instructions for the Tovrel agent itself.
 
 ## Current state
 
-- Tovrel is at the design stage. **There is no code, build or test suite yet.**
+- Tovrel is still mostly a design. **The first code exists, but nothing runs
+  yet:** `crates/` holds the product-name constant, the encoding of signed
+  content (`manifest`), the workspace launcher's request format
+  (`launch-wire`), and parts of the launcher (`launch`): host IDs, unit names,
+  records on disk, the workspace lock, reading cgroups and process IDs, the
+  fixed container settings, the directories of a start, the steps that give
+  up host root, and the operations and the supervisor built from them
+  (`ops`), and the front door that answers one request per connection
+  (`serve`). So the launcher carries out all nine of its requests when asked
+  over its socket: create, prepare, start, stop, query, list, set image, set
+  disk limit (XFS project quotas, `quota`) and delete. It can't yet: set
+  memory or process limits on a start (the numbers have no source), check
+  image or gVisor files against hashes, clean up the directories of old
+  starts before deletion, or recover after a host restart. A list reply
+  doesn't carry resource or disk usage. There are no systemd unit files in
+  the repository (they come with the installer); the end-to-end test writes
+  its own. Nothing calls the launcher yet: the core doesn't exist. The tests
+  pass on Windows and on Linux (Debian 13).
+- The launcher runs `systemd-run`, `xfs_quota` and `xfs_io` with fixed
+  arguments. `xfs_quota` exits with 0 even when it fails, so never take its
+  exit status as success: read the setting back, as `quota` does.
+- `ops` and `serve` are covered end to end by one test, `tests/workspace.rs`,
+  which sends requests to the launcher's socket and starts a real workspace
+  under systemd and gVisor. It is ignored by default and has heavy
+  requirements (below). The unit tests don't cover `ops`; say which of the
+  two you ran when you report on it.
+- The launcher depends on `nix` and `rustix`, on Linux only, as agreed with
+  the maintainer. Any further dependency there still needs agreement first.
+- `tests/data/` holds test data shared between languages. Don't edit a
+  generated file there by hand.
 - The layout in [ARCHITECTURE.md](ARCHITECTURE.md#planned-repository-layout) is
   a plan. Check that a file exists before you refer to it.
-- Don't invent commands, test results, benchmarks or features. When you add the
-  first build or test command, document it here in the same change.
+- Don't invent commands, test results, benchmarks or features. When you add a
+  build or test command, document it here in the same change.
 - Read [ARCHITECTURE.md](ARCHITECTURE.md) and [CONTRIBUTING.md](CONTRIBUTING.md)
   before making changes.
+
+## Build and test
+
+Rust 1.100 or later. Run these from the repository root before handing in a
+change:
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Some launcher code is for Linux only and isn't compiled elsewhere, so a run on
+Windows or macOS doesn't cover it. A few tests create files owned by other
+accounts; they are marked `ignore` and need root. The `privdrop` test really
+gives up root in a child process; without root it prints that it was skipped
+and tests nothing. The `workspace` test also needs systemd, `setpriv`,
+xfsprogs, a kernel with XFS, a static busybox at `/usr/bin/busybox`, and an
+unpacked gVisor release named in `TOVREL_TEST_GVISOR`. For its duration it
+writes the launcher's configuration under `/etc`, two unit files under
+`/run/systemd/system` and the socket under `/run`, and mounts a 512 MB XFS
+image from a file; it refuses to run if the configuration, units or socket
+are already there. Run these only on a throwaway Linux machine or virtual
+machine:
+
+```bash
+sudo -E TOVREL_TEST_GVISOR=/path/to/gvisor cargo test --workspace -- --include-ignored
+```
 
 ## Security rules
 
