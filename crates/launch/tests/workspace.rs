@@ -34,11 +34,13 @@ use tovrel_launch::config::{Config, config_path};
 use tovrel_launch::ids::HostIdRange;
 use tovrel_launch::names;
 use tovrel_launch::ops::Launcher;
+use tovrel_launch::quota::Usage;
 use tovrel_launch::record::{StartOutcome, WorkspaceState};
 use tovrel_launch::store::Store;
 use tovrel_launch_wire::{ImageId, StartId, WorkspaceId};
 
 const FIRST_ID: u32 = 210_000;
+const MIB: u64 = 1 << 20;
 /// Stand-ins for the two service accounts. systemd only hands a socket to
 /// a group that exists, so these are accounts every Linux system has
 /// (`daemon` and `bin`) rather than made-up numbers; the test creates no
@@ -83,6 +85,10 @@ impl Drop for Machine {
             let _ = fs::remove_file(Path::new(UNIT_DIR).join(unit));
         }
         systemctl(&["daemon-reload"]);
+        let _ = Command::new("umount")
+            .arg(self.dir.join("data"))
+            .stderr(std::process::Stdio::null())
+            .status();
         let _ = fs::remove_dir_all(&self.dir);
         let _ = fs::remove_dir_all(&self.etc);
         let _ = fs::remove_dir_all(&self.socket_dir);
@@ -149,7 +155,26 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     mode(&dir, 0o755);
     mode(&dir.join("records"), 0o700);
     mode(&dir.join("run"), 0o711);
-    mode(&dir.join("data"), 0o711);
+    // The reserved space for workspaces: a small XFS filesystem in a file,
+    // mounted with project quotas. `-K` as the design requires for a file.
+    let image_file = dir.join("space.img");
+    let run = |program: &str, args: &[&str]| {
+        let status = Command::new(program).args(args).status().unwrap();
+        assert!(status.success(), "{program} {args:?}");
+    };
+    let data = dir.join("data");
+    run("truncate", &["-s", "512M", image_file.to_str().unwrap()]);
+    run("mkfs.xfs", &["-q", "-K", image_file.to_str().unwrap()]);
+    run(
+        "mount",
+        &[
+            "-o",
+            "loop,prjquota",
+            image_file.to_str().unwrap(),
+            data.to_str().unwrap(),
+        ],
+    );
+    mode(&data, 0o711);
     // Two installed images: only mount points and a digest each.
     let other_image = ImageId::from_bytes([0xc3; 16]);
     for (installed, digest) in [(image, "ab"), (other_image, "cd")] {
@@ -176,14 +201,22 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
         .unwrap();
     }
     // The first program in the container: a script run by a static busybox
-    // that sits next to it. It leaves a mark in the workspace's files and
-    // then stays, as the real one would.
+    // that sits next to it. It leaves a mark in the workspace's files, then
+    // tries to create 300 files and write 32 MiB, far more than it will be
+    // (with `touch`, not a redirection: a failed redirection on `:` ends a
+    // POSIX shell, and the script must go on after it hits the limit)
+    // allowed, and then stays, as the real one would.
     fs::copy("/usr/bin/busybox", dir.join("runner/busybox")).expect("a static busybox is needed");
     fs::write(
         dir.join("runner/init"),
         "#!/run/tovrel/bin/busybox sh\n\
-         /run/tovrel/bin/busybox id -u >> /work/log\n\
-         exec /run/tovrel/bin/busybox sleep 100000\n",
+         B=/run/tovrel/bin/busybox\n\
+         $B rm -f /work/big /work/f*\n\
+         $B id -u >> /work/log\n\
+         : > /work/big\n\
+         i=0; while [ $i -lt 300 ]; do $B touch /work/f$i; i=$((i+1)); done 2>/dev/null\n\
+         $B dd if=/dev/zero of=/work/big bs=1024k count=32 conv=notrunc 2>/dev/null\n\
+         exec $B sleep 100000\n",
     )
     .unwrap();
     mode(&dir.join("runner/busybox"), 0o755);
@@ -204,6 +237,8 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     let config = Config {
         range: HostIdRange::new(FIRST_ID, 300).unwrap(),
         project_id_first: 5_000,
+        disk_total_bytes: 64 * MIB,
+        disk_total_files: 10_000,
         core_uid: CORE,
         network_proxy_uid: NETWORK_PROXY,
         record_dir: text(dir.join("records")),
@@ -312,9 +347,12 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
             && waited < Duration::from_secs(8),
         "an unfinished request was answered after {waited:?}"
     );
-    // An operation that isn't carried out yet, and a workspace nobody made.
-    assert_eq!(ask_as(CORE, &["set-disk-limit", &ws_text]), "Unsupported");
+    // A workspace nobody made.
     assert_eq!(ask_as(CORE, &["delete", &ws_text]), "Failed");
+    assert_eq!(
+        ask_as(CORE, &["set-disk-limit", &ws_text, "8388608", "100"]),
+        "Failed"
+    );
 
     // Create, and only once.
     assert_eq!(ask("create", None, Some(&image.to_string())), "Done");
@@ -330,6 +368,48 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     // Nothing starts that wasn't prepared.
     assert_eq!(ask("start", Some(start(1)), None), "Refused");
 
+    // The new tree carries the workspace's project ID before anything has
+    // run in it, and has no limit yet. Without a limit nothing is prepared.
+    assert_eq!(
+        launcher.disk_usage(workspace).unwrap(),
+        Usage {
+            bytes_used: 0,
+            bytes_limit: 0,
+            files_used: 3,
+            files_limit: 0
+        }
+    );
+    assert_eq!(ask("prepare", Some(start(1)), Some("open")), "Refused");
+    let limit = |bytes: u64, files: u64| {
+        ask_as(
+            CORE,
+            &[
+                "set-disk-limit",
+                &ws_text,
+                &bytes.to_string(),
+                &files.to_string(),
+            ],
+        )
+    };
+    // Above the configured total, not a whole number of blocks, zero, and
+    // from the wrong account: all turned away, and nothing is recorded.
+    assert_eq!(limit(config.disk_total_bytes + 4096, 100), "Refused");
+    assert_eq!(limit(8 * MIB, config.disk_total_files + 1), "Refused");
+    assert_eq!(limit(8 * MIB + 1, 100), "Refused");
+    assert_eq!(limit(0, 100), "Refused");
+    assert_eq!(limit(8 * MIB, 0), "Refused");
+    assert_eq!(
+        ask_as(0, &["set-disk-limit", &ws_text, "8388608", "100"]),
+        "Forbidden"
+    );
+    assert_eq!(launcher.record(workspace).unwrap().disk_bytes, 0);
+    assert_eq!(launcher.disk_usage(workspace).unwrap().bytes_limit, 0);
+    assert_eq!(limit(8 * MIB, 100), "Done");
+    let limited = launcher.record(workspace).unwrap();
+    assert_eq!((limited.disk_bytes, limited.disk_files), (8 * MIB, 100));
+    let enforced = launcher.disk_usage(workspace).unwrap();
+    assert_eq!((enforced.bytes_limit, enforced.files_limit), (8 * MIB, 100));
+
     // First start, open workspace.
     assert_eq!(ask("prepare", Some(start(1)), Some("open")), "Done");
     assert_eq!(ask("start", Some(start(1)), None), "Done");
@@ -341,6 +421,36 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
     });
     let owner = fs::metadata(&log).unwrap();
     assert_eq!((owner.uid(), owner.gid()), (ids.user(), ids.root()));
+    // The program asked for 300 files and 32 MiB. The kernel stopped it at
+    // the workspace's limits, wherever in its tree it wrote.
+    let files_dir = dir.join("data").join(&ws_text).join("files");
+    let mut last = None;
+    wait_for("the container to hit its limits", || {
+        // Settled: the same usage twice in a row, with something written.
+        let now = launcher.disk_usage(workspace).unwrap();
+        let settled = last == Some(now) && now.bytes_used > MIB;
+        last = Some(now);
+        std::thread::sleep(Duration::from_millis(150));
+        settled
+    });
+    let used = launcher.disk_usage(workspace).unwrap();
+    assert!(used.bytes_used <= 8 * MIB, "{used:?}");
+    assert!(
+        used.bytes_used >= 7 * MIB,
+        "the limit was not reached: {used:?}"
+    );
+    assert_eq!(used.files_used, 100, "{used:?}");
+    let big = fs::metadata(files_dir.join("big"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert!(big > 0 && big <= 8 * MIB, "big is {big} bytes");
+    assert!(fs::read_dir(&files_dir).unwrap().count() < 100);
+    // The limit can be raised while the workspace runs.
+    assert_eq!(limit(16 * MIB, 200), "Done");
+    assert_eq!(
+        launcher.disk_usage(workspace).unwrap().bytes_limit,
+        16 * MIB
+    );
     // No process of the start is host root, and there are several.
     let pids = fs::read_to_string(unit_cgroup(start(1)).join("cgroup.procs")).unwrap();
     assert!(pids.lines().count() >= 3, "{pids}");
@@ -523,6 +633,16 @@ fn a_workspace_starts_runs_a_program_stops_and_starts_again() {
         "start directories are left"
     );
     assert!(!lock_file.exists(), "the lock file is left");
+    // Its project has nothing left and no limit.
+    assert_eq!(
+        launcher.disk_usage(workspace).unwrap(),
+        Usage {
+            bytes_used: 0,
+            bytes_limit: 0,
+            files_used: 0,
+            files_limit: 0
+        }
+    );
     // What the links pointed at was not touched.
     assert_eq!(
         fs::read_to_string(canary_dir.join("keep")).unwrap(),

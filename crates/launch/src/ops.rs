@@ -18,9 +18,11 @@
 //!
 //! Further operations: query, list, set image and delete.
 //!
-//! Not here yet: disk quotas, resource limits on the unit (their values need
-//! a source first), and checking the image and the gVisor files against
-//! recorded hashes.
+//! Further operations: set a disk limit (XFS project quotas, see `quota`).
+//!
+//! Not here yet: resource limits on the unit (their values need a source
+//! first), and checking the image and the gVisor files against recorded
+//! hashes.
 
 use std::fs;
 use std::io;
@@ -42,6 +44,7 @@ use crate::prepare::{
 };
 use crate::privdrop::{DropError, drop_host_root, drop_own_capabilities};
 use crate::procs::{self, Violation};
+use crate::quota::{Quota, QuotaError, Usage};
 use crate::record::{LastStart, Record, StartOutcome, WorkspaceState};
 use crate::spec::{Layout, LayoutError, oci_config, runsc_args};
 use crate::store::{Store, StoreError};
@@ -71,6 +74,8 @@ pub enum OpError {
     Layout(LayoutError),
     /// Giving up host root failed.
     Drop(DropError),
+    /// A disk limit could not be set or confirmed.
+    Quota(QuotaError),
     /// A process of the start is not what it must be.
     Violation(Violation),
     /// The system refused an operation.
@@ -90,6 +95,7 @@ impl core::fmt::Display for OpError {
             Self::Cgroup(e) => write!(f, "{e}"),
             Self::Layout(e) => write!(f, "{e}"),
             Self::Drop(e) => write!(f, "{e}"),
+            Self::Quota(e) => write!(f, "{e}"),
             Self::Violation(e) => write!(f, "{e}"),
             Self::Io(kind) => write!(f, "operation failed: {kind}"),
             Self::Refused(why) => write!(f, "refused: {why}"),
@@ -118,6 +124,7 @@ from_error!(
     LayoutError => Layout,
     DropError => Drop,
     Violation => Violation,
+    QuotaError => Quota,
 );
 
 impl From<io::Error> for OpError {
@@ -304,7 +311,13 @@ impl Launcher {
         let digest = self.installed_image(image)?;
         let record = self.store.create(workspace, image, digest)?;
         let ids = self.ids(&record)?;
-        create_workspace_dirs(Path::new(&self.config.data_root), workspace, &ids)?;
+        // The reserved space must be there before anything is put in it.
+        let quota = Quota::at(&self.config.data_root)?;
+        let dirs = create_workspace_dirs(Path::new(&self.config.data_root), workspace, &ids)?;
+        // The tree gets its project ID now, while it is empty and nothing
+        // of the workspace has ever run.
+        let top = Path::new(&self.config.data_root).join(workspace.to_string());
+        quota.assign_project(&top, &[&top, &dirs.files, &dirs.tmp], record.project_id)?;
         WorkspaceLock::create_file(&self.lock_path(workspace))?;
         Ok(record)
     }
@@ -332,6 +345,16 @@ impl Launcher {
                     "the previous start is not confirmed stopped",
                 ));
             }
+        }
+        // No limit, no start: without one the workspace could fill the space
+        // all workspaces share. And the limit recorded must be the one the
+        // kernel enforces right now.
+        if record.disk_bytes == 0 || record.disk_files == 0 {
+            return Err(OpError::Refused("the workspace has no disk limit"));
+        }
+        let enforced = Quota::at(&self.config.data_root)?.usage(record.project_id)?;
+        if (enforced.bytes_limit, enforced.files_limit) != (record.disk_bytes, record.disk_files) {
+            return Err(OpError::Quota(QuotaError::NotApplied));
         }
         let ids = self.ids(&record)?;
         let files = verify_workspace_dirs(Path::new(&self.config.data_root), workspace, &ids)?;
@@ -572,6 +595,46 @@ impl Launcher {
         Ok(())
     }
 
+    /// Sets a workspace's disk limits. They may be changed while it runs.
+    ///
+    /// No single workspace may be given more than the total root configured.
+    /// The limit is applied first and recorded after it has been read back
+    /// from the kernel.
+    pub fn set_disk_limit(
+        &self,
+        workspace: WorkspaceId,
+        bytes: u64,
+        files: u64,
+    ) -> Result<(), OpError> {
+        let record = self.store.load(workspace)?;
+        if record.state != WorkspaceState::Usable {
+            return Err(OpError::Refused("workspace is being deleted or is deleted"));
+        }
+        if bytes > self.config.disk_total_bytes || files > self.config.disk_total_files {
+            return Err(OpError::Refused("disk limit is above the configured total"));
+        }
+        match Quota::at(&self.config.data_root)?.set_limit(record.project_id, bytes, files) {
+            Ok(()) => {}
+            Err(QuotaError::BadLimit) => {
+                return Err(OpError::Refused(
+                    "disk limit is zero or not a whole number of blocks",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.store.update(workspace, |record| {
+            record.disk_bytes = bytes;
+            record.disk_files = files;
+        })?;
+        Ok(())
+    }
+
+    /// What the kernel reports the workspace uses, and its limits.
+    pub fn disk_usage(&self, workspace: WorkspaceId) -> Result<Usage, OpError> {
+        let record = self.store.load(workspace)?;
+        Ok(Quota::at(&self.config.data_root)?.usage(record.project_id)?)
+    }
+
     /// Deletes a workspace: its files, the directories of its starts and its
     /// lock file. Its record stays, marked deleted, so that its identifier,
     /// host IDs and project ID are never used again.
@@ -656,6 +719,8 @@ impl Launcher {
             gone(fs::remove_dir(&start_dir))?;
         }
         gone(fs::remove_dir(&run))?;
+        // The project ID is never used again; its limits go with the files.
+        Quota::at(&self.config.data_root)?.clear_limit(record.project_id)?;
 
         if self.has_processes(workspace)? {
             return Err(OpError::Refused("the workspace has processes"));

@@ -177,6 +177,8 @@ impl Store {
             project_id,
             image,
             image_sha256,
+            disk_bytes: 0,
+            disk_files: 0,
             last_start: None,
         };
         self.write_record(&record)?;

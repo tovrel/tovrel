@@ -10,6 +10,7 @@
 //!   launch_client delete  <workspace>
 //!   launch_client query   <workspace> <start>
 //!   launch_client set-image <workspace> <image>
+//!   launch_client set-disk-limit <workspace> <bytes> <files>
 //!   launch_client list
 //!   launch_client zeros             56 zero bytes, which are not a request
 //!   launch_client partial           ten bytes of a request, then nothing
@@ -67,11 +68,14 @@ fn main() -> ExitCode {
             .zip(st(start))
             .map(|(workspace, start)| Request::Stop { workspace, start }),
         ["delete", workspace] => ws(workspace).map(|workspace| Request::Delete { workspace }),
-        ["set-disk-limit", workspace] => ws(workspace).map(|workspace| Request::SetDiskLimit {
-            workspace,
-            bytes: 1 << 30,
-            files: 100_000,
-        }),
+        ["set-disk-limit", workspace, bytes, files] => ws(workspace)
+            .zip(bytes.parse().ok())
+            .zip(files.parse().ok())
+            .map(|((workspace, bytes), files)| Request::SetDiskLimit {
+                workspace,
+                bytes,
+                files,
+            }),
         ["query", workspace, start] => ws(workspace)
             .zip(st(start))
             .map(|(workspace, start)| Request::Query { workspace, start }),

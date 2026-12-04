@@ -11,7 +11,7 @@ use core::fmt;
 use tovrel_launch_wire::{ImageId, StartId, WorkspaceId};
 
 /// Upper bound on the size of a record file, in bytes. The longest record the
-/// encoder can produce is under 340 bytes (every number at its widest); the
+/// encoder can produce is under 420 bytes (every number at its widest); the
 /// bound only has to be above that. A test checks it.
 pub const MAX_RECORD_LEN: usize = 512;
 
@@ -75,6 +75,11 @@ pub struct Record {
     pub image: ImageId,
     /// SHA-256 of that image, as recorded when the image was chosen.
     pub image_sha256: [u8; 32],
+    /// The limit on the workspace's disk space, in bytes. 0 until one is
+    /// set; a workspace without a limit isn't started.
+    pub disk_bytes: u64,
+    /// The limit on the number of files and directories. 0 until set.
+    pub disk_files: u64,
     /// The most recent start, if there was one.
     pub last_start: Option<LastStart>,
 }
@@ -203,6 +208,8 @@ impl Record {
              project_id={}\n\
              image={}\n\
              image_sha256={}\n\
+             disk_bytes={}\n\
+             disk_files={}\n\
              last_start={last_start}\n",
             self.workspace,
             self.state.as_str(),
@@ -211,6 +218,8 @@ impl Record {
             self.project_id,
             self.image,
             Hex(&self.image_sha256),
+            self.disk_bytes,
+            self.disk_files,
         )
     }
 
@@ -234,6 +243,8 @@ impl Record {
         let project_id = number(field("project_id")?)?;
         let image = ImageId::from_hex(field("image")?).ok_or(RecordError::Value)?;
         let image_sha256 = parse_hex(field("image_sha256")?).ok_or(RecordError::Value)?;
+        let disk_bytes = number(field("disk_bytes")?)?;
+        let disk_files = number(field("disk_files")?)?;
         let last_start = match field("last_start")? {
             "none" => None,
             value => {
@@ -268,6 +279,8 @@ impl Record {
             project_id,
             image,
             image_sha256,
+            disk_bytes,
+            disk_files,
             last_start,
         };
         // Catches every other spelling: "+7", "007", spaces, upper case.
@@ -308,6 +321,8 @@ mod tests {
             project_id: 5_007,
             image: ImageId::from_bytes([0x22; 16]),
             image_sha256: [0x33; 32],
+            disk_bytes: 8_388_608,
+            disk_files: 1_000,
             last_start: Some(LastStart {
                 start: StartId::from_bytes([0x44; 16]),
                 open: true,
@@ -323,7 +338,7 @@ mod tests {
             sample().encode(),
             format!(
                 "format=1\nworkspace={}\nstate=usable\nslot=7\nhost_id_first=200021\n\
-                 project_id=5007\nimage={}\nimage_sha256={}\nlast_start={},open,1796256000,stopped\n",
+                 project_id=5007\nimage={}\nimage_sha256={}\ndisk_bytes=8388608\ndisk_files=1000\nlast_start={},open,1796256000,stopped\n",
                 "11".repeat(16),
                 "22".repeat(16),
                 "33".repeat(32),
@@ -369,6 +384,8 @@ mod tests {
             slot: u32::MAX,
             host_id_first: u32::MAX,
             project_id: u32::MAX,
+            disk_bytes: u64::MAX,
+            disk_files: u64::MAX,
             last_start: Some(LastStart {
                 start: StartId::from_bytes([0xff; 16]),
                 open: false,
@@ -378,7 +395,7 @@ mod tests {
             ..sample()
         };
         let text = record.encode();
-        assert!(text.len() < 340, "{}", text.len());
+        assert!(text.len() < 420, "{}", text.len());
         assert!(text.len() <= MAX_RECORD_LEN);
         assert_eq!(Record::parse(text.as_bytes()), Ok(record));
     }
@@ -411,6 +428,10 @@ mod tests {
             ("workspace=11", "workspace=1G"),
             ("workspace=11", "Workspace=11"),
             ("image_sha256=33", "image_sha256=3"),
+            ("disk_bytes=8388608", "disk_bytes=8388608.0"),
+            ("disk_bytes=8388608", "disk_bytes=8M"),
+            ("disk_files=1000", "disk_files=-1"),
+            ("disk_files=1000", "disk_files=18446744073709551616"),
         ] {
             let bad = good.replacen(from, to, 1);
             assert_ne!(bad, good, "{from:?} not found");

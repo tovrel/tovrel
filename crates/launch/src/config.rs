@@ -42,6 +42,11 @@ pub struct Config {
     pub range: HostIdRange,
     /// The first XFS project ID reserved for workspaces.
     pub project_id_first: u32,
+    /// The most disk space one workspace may be given, in bytes: the
+    /// total the user reserved for workspaces.
+    pub disk_total_bytes: u64,
+    /// The most files and directories one workspace may be given.
+    pub disk_total_files: u64,
     /// The account of the service that creates the host socket.
     pub core_uid: u32,
     /// The account of the service that creates the network socket.
@@ -50,7 +55,8 @@ pub struct Config {
     pub record_dir: String,
     /// Where the directories of each start go.
     pub run_root: String,
-    /// Where workspace files go: the reserved space.
+    /// Where workspace files go: the reserved space. It must be the mount
+    /// point of an XFS filesystem with project quotas.
     pub data_root: String,
     /// The installed images.
     pub image_root: String,
@@ -128,6 +134,8 @@ impl Config {
              host_id_first={}\n\
              host_id_count={}\n\
              project_id_first={}\n\
+             disk_total_bytes={}\n\
+             disk_total_files={}\n\
              core_uid={}\n\
              network_proxy_uid={}\n\
              record_dir={}\n\
@@ -144,6 +152,8 @@ impl Config {
             self.range.first(),
             self.range.len(),
             self.project_id_first,
+            self.disk_total_bytes,
+            self.disk_total_files,
             self.core_uid,
             self.network_proxy_uid,
             self.record_dir,
@@ -192,6 +202,12 @@ impl Config {
         let config = Self {
             range,
             project_id_first: number(field("project_id_first")?)?,
+            disk_total_bytes: field("disk_total_bytes")?
+                .parse()
+                .map_err(|_| ConfigError::Value)?,
+            disk_total_files: field("disk_total_files")?
+                .parse()
+                .map_err(|_| ConfigError::Value)?,
             core_uid: number(field("core_uid")?)?,
             network_proxy_uid: number(field("network_proxy_uid")?)?,
             record_dir: path(field("record_dir")?)?,
@@ -262,6 +278,8 @@ mod tests {
         Config {
             range: HostIdRange::new(200_000, 3_000).unwrap(),
             project_id_first: 5_000,
+            disk_total_bytes: 1 << 40,
+            disk_total_files: 10_000_000,
             core_uid: 990,
             network_proxy_uid: 991,
             record_dir: "/var/lib/x/launch".to_owned(),

@@ -76,6 +76,7 @@ fn answer_for(result: Result<(), OpError>) -> Response {
                 | OpError::Cgroup(_)
                 | OpError::Layout(_)
                 | OpError::Drop(_)
+                | OpError::Quota(_)
                 | OpError::Violation(_)
                 | OpError::Io(_) => Response::Failed,
             }
@@ -138,7 +139,11 @@ fn carry_out(request: Request, following: &mut Vec<WorkspaceId>) -> Response {
         },
         Request::SetImage { workspace, image } => answer_for(launcher.set_image(workspace, image)),
         Request::Delete { workspace } => answer_for(launcher.delete(workspace)),
-        Request::SetDiskLimit { .. } => Response::Unsupported,
+        Request::SetDiskLimit {
+            workspace,
+            bytes,
+            files,
+        } => answer_for(launcher.set_disk_limit(workspace, bytes, files)),
     }
 }
 
