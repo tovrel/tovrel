@@ -28,9 +28,14 @@
 //!   one with a device's signature;
 //! - `external`: external operations, each started at most once;
 //! - `release`: releases, each good for creating one open workspace;
-//! - `schedule`: the confirmed settings of repeating scheduled tasks.
+//! - `schedule`: the confirmed settings of repeating scheduled tasks;
+//! - `attachment`: files stored before the action that sends them;
+//! - `grant`: reply grants, new mail and the workspace made for each, and
+//!   replying without asking;
+//! - `check`: which outside content a workspace depends on, whether it
+//!   has been checked, and so whether the workspace may use grants.
 //!
-//! Not here yet: attachments, grants, sign-in, changing a connection or entering its secret, the rest of the activity log (content, retention, the file), the
+//! Not here yet: grants for organizing mail, attachments, grants, sign-in, changing a connection or entering its secret, the rest of the activity log (content, retention, the file), the
 //! small separate store for pausing when the disk is full, and any interface
 //! to other services.
 
@@ -38,11 +43,14 @@
 
 pub mod action;
 pub mod add;
+pub mod attachment;
 pub mod card;
+pub mod check;
 pub mod commit;
 pub mod connection;
 pub mod db;
 pub mod external;
+pub mod grant;
 pub mod guard;
 pub mod ids;
 pub mod key;

@@ -447,7 +447,11 @@ impl<E: Entropy> Guard<E> {
             now.unix_seconds,
             &Entry::StartEnded { workspace, start },
         )?;
+        // What this start uploaded and never put into an action goes.
+        crate::attachment::drop_unsubmitted(&tx, workspace)?;
         tx.commit()?;
+        self.uploads
+            .retain(|_, upload| upload.workspace != workspace);
         Ok(true)
     }
 
@@ -476,6 +480,8 @@ impl<E: Entropy> Guard<E> {
         tx.commit()?;
         self.receipts
             .retain(|_, receipt| receipt.workspace != workspace);
+        self.uploads
+            .retain(|_, upload| upload.workspace != workspace);
         if !self.db.truncate_log() {
             return Err(Denied::NotCleared);
         }

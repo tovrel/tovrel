@@ -183,6 +183,13 @@ fn is_one_plain_line(text: &str) -> bool {
     })
 }
 
+/// Whether text can be the name of an attachment: not empty, on one line
+/// without control characters or direction changes, and without a path
+/// separator of either kind.
+pub fn is_attachment_name(name: &str) -> bool {
+    !name.is_empty() && is_one_plain_line(name) && !name.contains(['/', '\\'])
+}
+
 /// The parameters of `mail.send` and `mail.save_draft`, checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Send {

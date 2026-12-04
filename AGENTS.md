@@ -68,8 +68,26 @@ not instructions for the Tovrel agent itself.
   writing, a one-line subject, a body without carriage returns, one plain
   `Message-ID` for a reply), as are a release (one text) and a schedule;
   those of reading and organizing mail are only checked for being a flat
-  canonical object. A package list can't be released yet. It has no
-  interface to other services yet, and no attachments, grants or sign-in.
+  canonical object. A package list can't be released yet. A file to be
+  sent is uploaded to the guard first, in pieces, by the workspace's own
+  program: the guard hashes it as it arrives, counts it against that
+  workspace's space, lists its name, size and hash in the fingerprint and
+  on the card, hashes the stored copy again before the operation starts,
+  and deletes the content once it can no longer be sent. The space per
+  workspace is a setting with no source yet. Outside content is registered
+  before the agent gets it (a read registers itself when its receipt is
+  used), each piece with its own check; a workspace's grant state is the
+  worst of the checks it depends on, including those that came with
+  content it was given, and only a device signature clears a suspicion or
+  a check that keeps failing. There is one kind of grant, the reply grant:
+  a card for a plain reply offers it, a separate device signature creates
+  it from the approved card, and it lets the workspace made for one
+  reported new mail answer that mail once, without a card, when the reply
+  is exactly to that address and `Message-ID`, the previous automatic
+  reply was opened, the checks it depends on are clean and, for the narrow
+  scope, it was given no other private content. Grants for organizing mail
+  don't exist yet. It has no
+  interface to other services yet, and no sign-in.
   The log has no deletable content, retention or file yet. `ops` depends
   on `idna`, with `idna_adapter` pinned to 1.1.0 so that it doesn't bring
   in the ICU crates, as agreed with the maintainer; the guard links it, so

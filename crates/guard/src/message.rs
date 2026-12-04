@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use tovrel_brand::PRODUCT_ID;
 use tovrel_manifest::{Int, Key, Value, encode};
 
-use crate::ids::{CardId, ConnectionId, DeviceId, InstanceId, Nonce};
+use crate::ids::{CardId, CheckId, ConnectionId, DeviceId, GrantId, InstanceId, Nonce};
 
 fn hex(bytes: &[u8]) -> String {
     use core::fmt::Write as _;
@@ -85,6 +85,39 @@ pub enum Action {
         /// The commitment to the configuration the user saw.
         config: [u8; 32],
     },
+    /// Confirm that a suspected injection was a false alarm.
+    ConfirmFalseAlarm {
+        /// The check.
+        check: CheckId,
+        /// The salted commitment to the content the user was shown.
+        content: [u8; 32],
+    },
+    /// Let content count as checked although its check keeps failing.
+    AllowFailedCheck {
+        /// The check.
+        check: CheckId,
+        /// The salted commitment to the content the user was shown.
+        content: [u8; 32],
+    },
+    /// Create a grant that an approved card offers.
+    CreateGrant {
+        /// The card.
+        card: CardId,
+        /// The SHA-256 of the card's manifest, which lists the offers.
+        manifest: [u8; 32],
+        /// Which of the offers.
+        option: u64,
+    },
+    /// Narrow a reply grant to the mail that triggered each reply.
+    NarrowGrant {
+        /// The grant.
+        grant: GrantId,
+    },
+    /// Revoke a grant.
+    RevokeGrant {
+        /// The grant.
+        grant: GrantId,
+    },
 }
 
 impl Action {
@@ -98,6 +131,11 @@ impl Action {
             Self::EnableConnection { .. } => "connection-enable",
             Self::DisableConnection { .. } => "connection-disable",
             Self::DeleteConnection { .. } => "connection-delete",
+            Self::ConfirmFalseAlarm { .. } => "check-false-alarm",
+            Self::AllowFailedCheck { .. } => "check-allow-failed",
+            Self::CreateGrant { .. } => "grant-create",
+            Self::NarrowGrant { .. } => "grant-narrow",
+            Self::RevokeGrant { .. } => "grant-revoke",
         };
         format!("{PRODUCT_ID}/{name}/v1")
     }
@@ -132,6 +170,33 @@ impl Action {
             | Self::DeleteConnection { connection, config } => {
                 body.insert(Key::new("connection")?, Value::Str(connection.to_string()));
                 body.insert(Key::new("config_commitment")?, Value::Str(hex(&config)));
+            }
+            Self::ConfirmFalseAlarm { check, content } => {
+                body.insert(Key::new("check")?, Value::Str(check.to_string()));
+                body.insert(Key::new("content_commitment")?, Value::Str(hex(&content)));
+                // The result the user is overruling.
+                body.insert(Key::new("result")?, Value::Str("suspected".to_owned()));
+            }
+            Self::AllowFailedCheck { check, content } => {
+                body.insert(Key::new("check")?, Value::Str(check.to_string()));
+                body.insert(Key::new("content_commitment")?, Value::Str(hex(&content)));
+                body.insert(Key::new("result")?, Value::Str("failed".to_owned()));
+            }
+            Self::CreateGrant {
+                card,
+                manifest,
+                option,
+            } => {
+                body.insert(Key::new("card")?, Value::Str(card.to_string()));
+                body.insert(Key::new("manifest_sha256")?, Value::Str(hex(&manifest)));
+                body.insert(Key::new("option")?, Value::Int(Int::new(option)?));
+            }
+            Self::NarrowGrant { grant } => {
+                body.insert(Key::new("grant")?, Value::Str(grant.to_string()));
+                body.insert(Key::new("scope")?, Value::Str("this_mail".to_owned()));
+            }
+            Self::RevokeGrant { grant } => {
+                body.insert(Key::new("grant")?, Value::Str(grant.to_string()));
             }
         }
         Some(Value::Object(body))

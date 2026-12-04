@@ -25,10 +25,11 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::action::IssuedReceipt;
 use crate::add::PendingName;
+use crate::attachment::Upload;
 use crate::commit;
 use crate::connection::{self, Change, PendingConnection};
 use crate::db::{Db, DbError};
-use crate::ids::{DeviceId, InstanceId, Nonce, ReceiptId};
+use crate::ids::{AttachmentId, DeviceId, GrantId, InstanceId, Nonce, ReceiptId};
 use crate::key::{DeviceKey, SIGNATURE_LEN};
 use crate::log::{self, Entry, Signed};
 use crate::message::Action;
@@ -146,6 +147,41 @@ pub enum Denied {
     /// The external operation is not in the state this needs. One that was
     /// started is never started again.
     WrongExternalState,
+    /// No grant has this identifier.
+    UnknownGrant,
+    /// The grant has been revoked.
+    GrantRevoked,
+    /// A grant for this already exists: the card made one, or one is in
+    /// force for the address.
+    GrantExists,
+    /// The card doesn't offer this, or its manifest is gone.
+    NotOffered,
+    /// The card was not approved.
+    CardNotApproved,
+    /// The grant can't be narrowed further.
+    AlreadyNarrow,
+    /// No mail was reported under this identifier.
+    UnknownMail,
+    /// The mail has its workspace already.
+    MailTaken,
+    /// No check has this identifier.
+    UnknownCheck,
+    /// The check is not in the state this needs.
+    WrongCheckState,
+    /// Not the content this check is about.
+    ChangedContent,
+    /// No snapshot has this identifier.
+    UnknownSnapshot,
+    /// No upload is going on under this identifier.
+    UnknownAttachment,
+    /// The upload was not the size it declared, or declared a size that
+    /// can't be written down. It was deleted.
+    BadUpload,
+    /// Not a plain file name.
+    BadName,
+    /// The workspace's space for attachments is used up. What it has
+    /// stored stays; it can free space by giving something up.
+    NoSpace,
     /// The receipt was never issued, was used, has expired, was voided by a
     /// restart, or is for another read.
     BadReceipt,
@@ -200,6 +236,22 @@ impl core::fmt::Display for Denied {
             Self::ChangedTimer => "scheduled task has other settings now",
             Self::UnknownExternal => "unknown external operation",
             Self::WrongExternalState => "external operation is not in the required state",
+            Self::UnknownGrant => "unknown grant",
+            Self::GrantRevoked => "grant is revoked",
+            Self::GrantExists => "such a grant exists already",
+            Self::NotOffered => "the card does not offer this",
+            Self::CardNotApproved => "card was not approved",
+            Self::AlreadyNarrow => "grant is already as narrow as it gets",
+            Self::UnknownMail => "unknown mail",
+            Self::MailTaken => "the mail has its workspace already",
+            Self::UnknownCheck => "unknown check",
+            Self::WrongCheckState => "check is not in the required state",
+            Self::ChangedContent => "not the content this check is about",
+            Self::UnknownSnapshot => "unknown snapshot",
+            Self::UnknownAttachment => "unknown attachment",
+            Self::BadUpload => "upload was not the size it declared",
+            Self::BadName => "not a plain file name",
+            Self::NoSpace => "the workspace's space for attachments is used up",
             Self::BadReceipt => "receipt is not valid for this read",
             Self::NotCleared => "done, but deleted content is not yet cleared",
             Self::NoEntropy => "no random bytes",
@@ -248,6 +300,10 @@ pub struct Settings {
     /// How long a receipt for a read can be used. It only has to cover the
     /// hop between two host services; the value comes from measuring that.
     pub receipt_lifetime: Duration,
+    /// How many bytes of attachments one workspace may have stored or be
+    /// uploading at a time. Computed by whoever installs the guard, from
+    /// the disk and the user's choices.
+    pub attachment_space: u64,
     /// The console's origin, as configured on the host. It is part of what a
     /// pairing proves.
     pub console_origin: String,
@@ -264,6 +320,7 @@ pub struct Guard<E: Entropy> {
     pub(crate) pending_names: HashMap<Nonce, PendingName>,
     pub(crate) pending_connections: HashMap<Nonce, PendingConnection>,
     pub(crate) receipts: HashMap<ReceiptId, IssuedReceipt>,
+    pub(crate) uploads: HashMap<AttachmentId, Upload>,
 }
 
 impl<E: Entropy> Guard<E> {
@@ -280,11 +337,14 @@ impl<E: Entropy> Guard<E> {
             pending_names: HashMap::new(),
             pending_connections: HashMap::new(),
             receipts: HashMap::new(),
+            uploads: HashMap::new(),
         };
         // A restart leaves every unfinished switch unfinished.
         guard.discard_confirmations().map_err(|_| DbError::Sqlite)?;
         // And nothing that was approved before the restart starts after it.
         guard.settle_externals(now).map_err(|_| DbError::Sqlite)?;
+        // An upload that was going on is over.
+        guard.discard_incomplete().map_err(|_| DbError::Sqlite)?;
         Ok(guard)
     }
 
@@ -498,6 +558,19 @@ impl<E: Entropy> Guard<E> {
             Action::DeleteConnection { connection, config } => {
                 connection::fits(conn, Change::Delete, connection, config)
             }
+            Action::ConfirmFalseAlarm { check, content } => {
+                crate::check::fits(conn, check, content, false)
+            }
+            Action::AllowFailedCheck { check, content } => {
+                crate::check::fits(conn, check, content, true)
+            }
+            Action::CreateGrant {
+                card,
+                manifest,
+                option,
+            } => crate::grant::fits_create(conn, card, manifest, option).map(|_| ()),
+            Action::NarrowGrant { grant } => crate::grant::fits_narrow(conn, grant),
+            Action::RevokeGrant { grant } => crate::grant::fits_revoke(conn, grant),
         }
     }
 
@@ -515,7 +588,12 @@ impl<E: Entropy> Guard<E> {
             | Action::Resume { .. }
             | Action::EnableConnection { .. }
             | Action::DisableConnection { .. }
-            | Action::DeleteConnection { .. } => self.issue(device, action, now),
+            | Action::DeleteConnection { .. }
+            | Action::ConfirmFalseAlarm { .. }
+            | Action::AllowFailedCheck { .. }
+            | Action::CreateGrant { .. }
+            | Action::NarrowGrant { .. }
+            | Action::RevokeGrant { .. } => self.issue(device, action, now),
             // The guard has to be given the name, or the settings, first.
             Action::AddDevice { .. } | Action::CreateConnection { .. } => Err(Denied::NeedsContent),
         }
@@ -584,7 +662,12 @@ impl<E: Entropy> Guard<E> {
             | Action::CreateConnection { .. }
             | Action::EnableConnection { .. }
             | Action::DisableConnection { .. }
-            | Action::DeleteConnection { .. } => None,
+            | Action::DeleteConnection { .. }
+            | Action::ConfirmFalseAlarm { .. }
+            | Action::AllowFailedCheck { .. }
+            | Action::CreateGrant { .. }
+            | Action::NarrowGrant { .. }
+            | Action::RevokeGrant { .. } => None,
         };
         // For a new connection: the settings and salt the guard stored when
         // it made the offer, checked the same way.
@@ -604,8 +687,22 @@ impl<E: Entropy> Guard<E> {
             | Action::Resume { .. }
             | Action::EnableConnection { .. }
             | Action::DisableConnection { .. }
-            | Action::DeleteConnection { .. } => None,
+            | Action::DeleteConnection { .. }
+            | Action::ConfirmFalseAlarm { .. }
+            | Action::AllowFailedCheck { .. }
+            | Action::CreateGrant { .. }
+            | Action::NarrowGrant { .. }
+            | Action::RevokeGrant { .. } => None,
         };
+
+        // A new grant's identifier.
+        let mut fresh = [0u8; 16];
+        if let Action::CreateGrant { .. } = action
+            && !self.entropy.fill(&mut fresh)
+        {
+            return Err(Denied::NoEntropy);
+        }
+        let fresh = GrantId::from_bytes(fresh);
 
         let tx = self
             .db
@@ -657,6 +754,18 @@ impl<E: Entropy> Guard<E> {
             Action::DeleteConnection { connection, .. } => {
                 connection::apply(&tx, Change::Delete, connection, now)?;
             }
+            Action::ConfirmFalseAlarm { check, .. } | Action::AllowFailedCheck { check, .. } => {
+                crate::check::clear(&tx, check)?;
+            }
+            Action::CreateGrant {
+                card,
+                manifest,
+                option,
+            } => {
+                crate::grant::create(&tx, fresh, card, manifest, option, now)?;
+            }
+            Action::NarrowGrant { grant } => crate::grant::narrow(&tx, grant)?,
+            Action::RevokeGrant { grant } => crate::grant::revoke(&tx, grant, now)?,
         }
         let signed = Signed {
             device,
@@ -683,6 +792,15 @@ impl<E: Entropy> Guard<E> {
             Action::DeleteConnection { connection, .. } => {
                 Entry::ConnectionDeleted { connection, signed }
             }
+            Action::ConfirmFalseAlarm { check, .. } => Entry::FalseAlarmConfirmed { check, signed },
+            Action::AllowFailedCheck { check, .. } => Entry::FailedCheckAllowed { check, signed },
+            Action::CreateGrant { card, .. } => Entry::GrantCreated {
+                grant: fresh,
+                card,
+                signed,
+            },
+            Action::NarrowGrant { grant } => Entry::GrantNarrowed { grant, signed },
+            Action::RevokeGrant { grant } => Entry::GrantRevoked { grant, signed },
         };
         log::append(&tx, now.unix_seconds, &entry)?;
         tx.execute(
@@ -753,6 +871,7 @@ pub(crate) mod tests {
             nonce_lifetime: LIFE,
             pairing_lifetime: PAIRING_LIFE,
             receipt_lifetime: RECEIPT_LIFE,
+            attachment_space: 1 << 20,
             console_origin: ORIGIN.to_owned(),
         }
     }

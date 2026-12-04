@@ -37,10 +37,11 @@
 
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
-use crate::action::{self, Operation, fingerprint};
+use crate::action::{self, Operation, fingerprint_with};
+use crate::attachment::{self, Listed};
 use crate::connection::{self, Kind};
 use crate::guard::{Denied, Entropy, Guard, Now};
-use crate::ids::{ActionId, CardId, ConnectionId, ExternalId, WorkspaceId};
+use crate::ids::{ActionId, CardId, ConnectionId, ExternalId, GrantId, WorkspaceId};
 use crate::log::{self, Entry};
 use crate::workspace::{self, State};
 
@@ -97,6 +98,15 @@ impl ExternalState {
     }
 }
 
+/// What an external operation rests on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Basis {
+    /// A person approved it on this card.
+    Card(CardId),
+    /// This grant allowed it.
+    Grant(GrantId),
+}
+
 /// An external operation the guard keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct External {
@@ -104,8 +114,8 @@ pub struct External {
     pub id: ExternalId,
     /// The action it carries out.
     pub action: ActionId,
-    /// The card whose approval it rests on.
-    pub card: CardId,
+    /// What it rests on.
+    pub basis: Basis,
     /// Its state.
     pub state: ExternalState,
 }
@@ -119,6 +129,11 @@ pub struct ExternalContent {
     pub operation: Operation,
     /// The parameters, exactly as they were approved.
     pub params: Vec<u8>,
+    /// The attachments, in order. Their content is read separately.
+    pub attachments: Vec<Listed>,
+    /// Whether it is an automatic reply: the mail then carries
+    /// `Auto-Submitted: auto-replied`, and nothing else is added.
+    pub auto_reply: bool,
 }
 
 /// Proof that "started" is on disk for this operation. It can only be had
@@ -147,20 +162,26 @@ pub enum Outcome {
 }
 
 fn load(conn: &rusqlite::Connection, id: ExternalId) -> Result<Option<External>, Denied> {
-    let row: Option<(Vec<u8>, Vec<u8>, i64)> = conn
+    type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, i64);
+    let row: Option<Row> = conn
         .query_row(
-            "SELECT action, card, state FROM externals WHERE id = ?1",
+            "SELECT action, card, grant_id, state FROM externals WHERE id = ?1",
             [id.as_bytes().as_slice()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((action, card, state)) = row else {
+    let Some((action, card, grant, state)) = row else {
         return Ok(None);
+    };
+    let basis = match (card, grant) {
+        (Some(card), None) => Basis::Card(CardId::from_bytes(action::id16(card)?)),
+        (None, Some(grant)) => Basis::Grant(GrantId::from_bytes(action::id16(grant)?)),
+        (Some(_), Some(_)) | (None, None) => return Err(Denied::Storage),
     };
     Ok(Some(External {
         id,
         action: ActionId::from_bytes(action::id16(action)?),
-        card: CardId::from_bytes(action::id16(card)?),
+        basis,
         state: ExternalState::from_code(state).ok_or(Denied::Storage)?,
     }))
 }
@@ -198,7 +219,12 @@ fn content(
         return Ok((workspace, None));
     };
     let connection = ConnectionId::from_bytes(action::id16(connection)?);
-    if stored.as_deref() != Some(fingerprint(Some(connection), operation, &params).as_slice()) {
+    let Some(attachments) = attachment::listed(conn, action)? else {
+        return Ok((workspace, None));
+    };
+    let print = fingerprint_with(Some(connection), operation, &params, &attachments)
+        .ok_or(Denied::Unencodable)?;
+    if stored.as_deref() != Some(print.as_slice()) {
         return Ok((workspace, None));
     }
     Ok((
@@ -207,14 +233,23 @@ fn content(
             connection,
             operation,
             params,
+            attachments,
+            auto_reply: false,
         }),
     ))
 }
 
 /// Why an operation that is waiting may not start now, if anything.
-fn obstacle(conn: &rusqlite::Connection, action: ActionId) -> Result<Option<Denied>, Denied> {
+fn obstacle(conn: &rusqlite::Connection, external: &External) -> Result<Option<Denied>, Denied> {
+    let action = external.action;
     if workspace::paused(conn)? {
         return Ok(Some(Denied::Paused));
+    }
+    // One that rests on a grant starts only while the grant is in force.
+    if let Basis::Grant(grant) = external.basis
+        && !crate::grant::in_force(conn, grant)?
+    {
+        return Ok(Some(Denied::GrantRevoked));
     }
     let (workspace, content) = content(conn, action)?;
     match workspace::state_if_live(conn, workspace)? {
@@ -225,6 +260,10 @@ fn obstacle(conn: &rusqlite::Connection, action: ActionId) -> Result<Option<Deni
     let Some(content) = content else {
         return Ok(Some(Denied::Storage));
     };
+    // The stored copies are hashed again: what starts is what was approved.
+    if !attachment::intact(conn, action)? {
+        return Ok(Some(Denied::Storage));
+    }
     Ok(match connection::enabled_kind(conn, content.connection)? {
         Some(Kind::Mail) => None,
         Some(Kind::Model | Kind::Search) | None => Some(Denied::WrongConnectionState),
@@ -232,7 +271,7 @@ fn obstacle(conn: &rusqlite::Connection, action: ActionId) -> Result<Option<Deni
 }
 
 /// Moves an operation to an end state and records it.
-fn end(
+pub(crate) fn end(
     conn: &rusqlite::Connection,
     id: ExternalId,
     state: ExternalState,
@@ -245,6 +284,13 @@ fn end(
     if changed != 1 {
         return Err(Denied::Storage);
     }
+    // It will not be sent, or not again: its attachments' content goes.
+    let action: Vec<u8> = conn.query_row(
+        "SELECT action FROM externals WHERE id = ?1",
+        [id.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    attachment::drop_content(conn, ActionId::from_bytes(action::id16(action)?))?;
     log::append(
         conn,
         now.unix_seconds,
@@ -274,9 +320,16 @@ impl<E: Entropy> Guard<E> {
             | ExternalState::Unknown
             | ExternalState::Void => return Err(Denied::WrongExternalState),
         }
-        content(&self.db.conn, external.action)?
+        let mut found = content(&self.db.conn, external.action)?
             .1
-            .ok_or(Denied::Storage)
+            .ok_or(Denied::Storage)?;
+        let auto_reply: i64 = self.db.conn.query_row(
+            "SELECT auto_reply FROM externals WHERE id = ?1",
+            [id.as_bytes().as_slice()],
+            |row| row.get(0),
+        )?;
+        found.auto_reply = auto_reply == 1;
+        Ok(found)
     }
 
     /// Decides whether an operation may be carried out now, and if so
@@ -299,7 +352,7 @@ impl<E: Entropy> Guard<E> {
             | ExternalState::Unknown
             | ExternalState::Void => return Err(Denied::WrongExternalState),
         }
-        if let Some(reason) = obstacle(&tx, external.action)? {
+        if let Some(reason) = obstacle(&tx, &external)? {
             end(&tx, id, ExternalState::Void, now)?;
             tx.commit()?;
             return Err(reason);
@@ -475,7 +528,9 @@ mod tests {
             ExternalContent {
                 connection: mail,
                 operation: Operation::MailSend,
-                params: SEND.to_vec()
+                params: SEND.to_vec(),
+                attachments: Vec::new(),
+                auto_reply: false,
             }
         );
         // Taking the content changed nothing.
